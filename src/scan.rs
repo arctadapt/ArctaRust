@@ -12,28 +12,16 @@ pub struct Report {
     pub matches: Vec<PathBuf>,
     pub partial: bool,
 }
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)] {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))] { meta.file_type().is_symlink() }
-}
+use arctarust::safety::{is_link, checked_root, checked_directory};
 fn skip(r: &mut Report) { r.skipped += 1; r.partial = true; }
 
 pub fn walk(root: &Path, query: Option<&str>) -> io::Result<Report> {
-    let meta = fs::symlink_metadata(root)?;
-    if !meta.is_dir() || is_link(&meta) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Choose an ordinary directory"));
-    }
+    let root = checked_root(root)?;
     let query = query.map(str::to_lowercase);
     let mut r = Report::default();
-    let mut pending = vec![(root.to_path_buf(), 0usize)];
+    let mut pending = vec![(root.clone(), 0usize)];
     'scan: while let Some((dir, depth)) = pending.pop() {
-        match fs::symlink_metadata(&dir) {
-            Ok(m) if m.is_dir() && !is_link(&m) => {},
-            _ => { skip(&mut r); continue; }
-        }
+        if checked_directory(&root, &dir).is_err() { skip(&mut r); continue; }
         let entries = match fs::read_dir(&dir) {
             Ok(v) => v, Err(_) => { skip(&mut r); continue; }
         };
