@@ -6,7 +6,7 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use an 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="ArctaRust Dock" Width="510" Height="86"
+        Title="ArctaRust Dock" Width="510" Height="100"
         WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True"
         Background="Transparent" ShowInTaskbar="True" Topmost="False"
         FontFamily="Segoe UI" WindowStartupLocation="Manual">
@@ -107,7 +107,7 @@ $ui.Compact.Add_Click({
     $state.Compact = -not $state.Compact
     $ui.Launchers.Visibility = if ($state.Compact) { 'Collapsed' } else { 'Visible' }
     $ui.Compact.Content = if ($state.Compact) { 'Expand' } else { 'Collapse' }
-    $window.Height = if ($state.Compact) { 38 } else { 86 }
+    $window.Height = if ($state.Compact) { 48 } else { 100 }
     Place-Dock
 })
 $window.Add_Closing({ $timer.Stop() })
