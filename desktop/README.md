@@ -21,3 +21,7 @@ The candidate uses a pinned serde_json parser (1.0.157) to read at most 8 KiB of
 ## Phase 11G
 
 Shared theme tokens now apply the chosen accent and spacing to the egui UI. The optional companion viewport opens only on explicit request, offers navigation to internal pages, and supports collapse, close, width and workspace-relative top/bottom placement. Dock opacity adjusts panel tint, not OS transparency. It remains an ordinary decorated window, not a system taskbar replacement, and does not register startup or launch external applications. Multi-viewport behavior and accessibility require Windows interactive testing. GPU integration, resolved lockfile review and production gates remain outstanding.
+
+## Phase 11H
+
+Explorer and Search rendering moved into file_views.rs and use egui virtual rows, reducing per-frame widget creation to the visible range. Listing and indexing limits remain unchanged; no benchmark result yet. Monitor draws up to 60 history samples, with gaps for unavailable readings. Candidate CI records the generated Cargo.lock and its checksum for dependency review and preserves a committed lockfile when available. The lockfile has not yet been committed. GPU telemetry, actual interactive Windows tests, signing and dependency audit remain pending.
