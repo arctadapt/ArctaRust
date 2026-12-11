@@ -1,0 +1,7 @@
+# ArctaRust native desktop candidate
+
+Experimental single-window Rust UI in a separate Cargo package. It uses the existing safe Rust Workspace directly; the current WPF QA package and Rust 1.85 core remain unchanged. Candidate versions are eframe 0.38.0 (glow renderer, default fonts only) and sysinfo 0.40.5 (system feature only), both requiring Rust 1.95. The UI has Explorer, Search, CPU/RAM/uptime monitoring, and in-memory preferences; Dock is a placeholder. No shell replacement, installer, process control or privilege changes. The telemetry provider does not collect process lists, GPU, disk or network metrics yet. Preference disk loading/saving, native dock and full design/accessibility work are pending.
+
+CI resolves an experimental dependency graph and type-checks it on a hosted Windows runner without publishing an executable. The generated desktop lockfile is not yet committed. This is not an approved dependency set: review the resolved graph, advisories, licenses, build scripts and native dependencies, commit the lockfile, and require locked builds before distribution. The core's forbid(unsafe_code) does not apply to dependency internals. Do not run on a personal machine until the reviewed Windows QA and security gates pass. No security guarantee is implied by selecting recent crate versions.
+
+References: https://docs.rs/eframe/0.38.0/eframe/ ; https://docs.rs/sysinfo/0.40.5/sysinfo/ .
