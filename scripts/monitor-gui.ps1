@@ -4,7 +4,9 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use an STA Windows PowerShell session.' }
 $snapshot = Join-Path $PSScriptRoot 'monitor-snapshot.ps1'
-[xml]$xaml = @'
+. (Join-Path $PSScriptRoot 'preferences.ps1')
+$palette = Get-ArctaPalette (Read-ArctaPreferences)
+$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ArctaRust — System Monitor" Width="1000" Height="700" MinWidth="680" MinHeight="520"
         Background="#10141C" Foreground="#E8EEF8" FontFamily="Segoe UI" WindowStartupLocation="CenterScreen">
@@ -53,9 +55,10 @@ $snapshot = Join-Path $PSScriptRoot 'monitor-snapshot.ps1'
   </Grid>
 </Window>
 '@
-$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml](ConvertTo-ArctaThemedMarkup $xaml $palette))))
 $ui = @{}
 foreach ($n in 'Pause','Cpu','Ram','Gpu','CpuLine','RamLine','Io','Uptime','Processes','Status') { $ui[$n] = $window.FindName($n) }
+$ui.Pause.BorderBrush = Get-ArctaBrush $palette.Accent
 $state = @{ Paused = $false; Job = $null; Next = [DateTime]::UtcNow; Cpu = (New-Object 'System.Collections.Generic.List[double]'); Ram = (New-Object 'System.Collections.Generic.List[double]') }
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(250)
