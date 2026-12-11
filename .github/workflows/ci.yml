@@ -36,3 +36,12 @@ jobs:
             if ($name -notin $snapshot[0].PSObject.Properties.Name) { throw "Missing property: $name" }
           }
           if (@($snapshot[0].Processes).Count -gt 100) { throw 'Process cap exceeded' }
+      - name: Test preference schema
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          . .\scripts\preferences.ps1
+          $p = ConvertTo-ArctaPreferences ([pscustomobject]@{ Theme = 'Light'; Accent = 'Teal'; DockPosition = 'Top'; DockOpacity = 75; DockWidth = 600; DockCompact = $true })
+          if ($p.Theme -ne 'Light' -or $p.Accent -ne 'Teal' -or $p.DockPosition -ne 'Top' -or $p.DockOpacity -ne 75 -or $p.DockWidth -ne 600 -or -not $p.DockCompact) { throw 'Valid preferences rejected' }
+          $bad = ConvertTo-ArctaPreferences ([pscustomobject]@{ Theme = 'unknown'; DockOpacity = 1; DockWidth = -10; DockCompact = 'true'; Command = 'ignored' })
+          if ($bad.Theme -ne 'Dark' -or $bad.DockOpacity -ne 93 -or $bad.DockWidth -ne 510 -or $bad.DockCompact -or 'Command' -in $bad.PSObject.Properties.Name) { throw 'Invalid preferences accepted' }
