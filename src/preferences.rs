@@ -94,9 +94,7 @@ mod tests {
     }
     #[test]
     fn compatible_schema() {
-        let mut p = Preferences::default();
-        p.theme = "Light".parse().unwrap();
-        p.accent = "Teal".parse().unwrap();
+        let p = Preferences { theme: "Light".parse().unwrap(), accent: "Teal".parse().unwrap(), ..Preferences::default() };
         assert!("unexpected".parse::<Theme>().is_err());
         assert_eq!(p.to_json(), r#"{"Theme":"Light","Accent":"Teal","DockPosition":"Bottom","DockOpacity":93,"DockWidth":510,"DockCompact":false}"#);
     }
