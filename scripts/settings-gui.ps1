@@ -39,7 +39,7 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use an 
      <Button x:Name="Save" Content="Save preferences" Padding="12,8" Margin="0,0,8,0"/>
      <Button x:Name="Reset" Content="Reset defaults" Padding="12,8"/>
     </StackPanel>
-    <TextBlock x:Name="Status" Text="Changes apply when the dock is reopened." TextWrapping="Wrap" Margin="0,12,0,0"/>
+    <TextBlock x:Name="Status" Text="Changes apply when each module is reopened." TextWrapping="Wrap" Margin="0,12,0,0"/>
    </StackPanel>
   </ScrollViewer>
  </Grid>
@@ -100,7 +100,7 @@ $ui.Accent.Add_SelectionChanged({ Show-Preview })
 $ui.Save.Add_Click({
     try {
         Save-ArctaPreferences (Current-Preferences)
-        $ui.Status.Text = 'Saved. Reopen dock to apply preferences.'
+        $ui.Status.Text = 'Saved. Reopen modules to apply preferences.'
     } catch { $ui.Status.Text = 'Save failed: ' + $_.Exception.Message }
 })
 $ui.Reset.Add_Click({ Set-Form (New-ArctaPreferences); $ui.Status.Text = 'Defaults loaded. Save to confirm.' })
