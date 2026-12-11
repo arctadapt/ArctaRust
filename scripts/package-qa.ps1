@@ -50,5 +50,6 @@ $zip = Join-Path $out 'ArctaRust-QA-windows-x64.zip'
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
 $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$zip.sha256",($sha + '  ArctaRust-QA-windows-x64.zip' + [Environment]::NewLine),$utf8)
+& (Join-Path $PSScriptRoot 'verify-qa-package.ps1') -Archive $zip -ExpectedSha256 $sha -ExpectedCommit $commit
 Write-Output "Internal QA package: $zip"
 Write-Output "SHA256: $sha"
