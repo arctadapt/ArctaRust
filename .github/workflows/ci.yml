@@ -92,6 +92,11 @@ jobs:
           $palette = Get-ArctaPalette $p
           $actual = ConvertTo-ArctaThemedMarkup '#10141C #E8EEF8' $palette
           if ($actual -ne "$($palette.Surface) $($palette.Text)") { throw 'Theme transformation mismatch' }
+      - name: Test preference storage in isolated fixture
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & .\scripts\test-preferences.ps1
       - name: Load WPF preview markup (dark and light)
         if: runner.os == 'Windows'
         shell: powershell
