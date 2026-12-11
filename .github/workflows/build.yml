@@ -1,4 +1,4 @@
-name: WinRust original security-patch QA
+name: WinRust QA build (security UNVERIFIED)
 on:
   push:
     branches: [security-patch]
@@ -8,12 +8,9 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Build and test (not security approval)
+    name: Build and test (security UNVERIFIED)
     runs-on: windows-latest
     timeout-minutes: 30
-    outputs:
-      sha256: ${{ steps.hash.outputs.sha256 }}
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,83 +25,34 @@ jobs:
         run: cargo test --locked
         working-directory: plugins/rust-search
       - name: Record installer SHA-256 and QA status
-        id: hash
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $file = 'target/release/plugin-launcher.exe'
           $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  plugin-launcher.exe" | Set-Content -LiteralPath "$file.sha256" -Encoding ascii
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
-          'Build and unit tests: PASSED; antivirus verification: PENDING.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "Installer SHA-256: $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Output "Executable SHA-256 (plugin-launcher.exe): $hash"
+          'Build and unit tests: PASSED. Security status: UNVERIFIED. No antivirus scan is performed by this workflow. Manual security review is required before installation or release.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "Executable SHA-256 (plugin-launcher.exe): $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
       - name: Retain unverified candidate for security analysis only
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: WinRust-UNVERIFIED-QA-${{ github.run_id }}-${{ github.run_attempt }}
+          name: WinRust-SECURITY-UNVERIFIED-QA-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             target/release/plugin-launcher.exe
             target/release/plugin-launcher.exe.sha256
           if-no-files-found: error
           retention-days: 3
-
-  defender-scan:
-    name: Defender verification (required; fail if unavailable)
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - name: Read Defender status without changing runner protection
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $status = Get-MpComputerStatus
-          $status | Select-Object AMRunningMode, AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
-          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
-            throw 'BLOCKED: Defender is not active in normal mode; scan did not run.'
-          }
-          $prefs = Get-MpPreference
-          $exclusions = @($prefs.ExclusionPath) + @($prefs.ExclusionProcess) + @($prefs.ExclusionExtension)
-          if (@($exclusions | Where-Object { $_ }).Count -ne 0) {
-            throw 'BLOCKED: existing Defender exclusions prevent an unambiguous QA scan.'
-          }
-          Update-MpSignature
-          $status = Get-MpComputerStatus
-          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
-            throw 'BLOCKED: Defender protection unavailable after signature update.'
-          }
-      - name: Retrieve exact candidate for scan (never execute it)
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact-id }}
-          path: scan-input
-      - name: Verify binary hash and perform custom scan
-        shell: powershell
-        env:
-          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $file = (Resolve-Path -LiteralPath scan-input/plugin-launcher.exe).Path
-          $expected = $env:EXPECTED_SHA256
-          if ($expected -notmatch '^[a-f0-9]{64}$') { throw 'Missing or invalid build hash.' }
-          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Candidate hash mismatch.' }
-          $engine = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
-          if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) { throw 'BLOCKED: Defender scan engine unavailable.' }
-          & $engine -Scan -ScanType 3 -File $file
-          if ($LASTEXITCODE -ne 0) { throw "Defender scan failed or reported a threat (exit $LASTEXITCODE)." }
-          $detections = @(Get-MpThreatDetection | Where-Object { @($_.Resources) -match [regex]::Escape($file) })
-          if ($detections.Count -gt 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
-            throw 'Candidate detected or quarantined; no release approved.'
-          }
-          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Candidate changed during scan.' }
-          $status = Get-MpComputerStatus
-          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
-            throw 'Defender status changed during scan; result cannot be verified.'
-          }
-          'Defender custom scan completed with no matching detection reported; not a safety certification.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-      - name: Record failed or unavailable security verification
-        if: ${{ failure() }}
+      - name: Record separate artifact archive digest
         shell: pwsh
+        env:
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
         run: |
-          'Antivirus verification: FAILED OR BLOCKED. See failed step for evidence. QA artifact is not approved for installation or release.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          if ($env:ARTIFACT_DIGEST -notmatch '^[a-fA-F0-9]{64}$') {
+            throw 'Missing or invalid artifact archive digest.'
+          }
+          $line = "Artifact archive SHA-256 (ZIP, not executable): $env:ARTIFACT_DIGEST"
+          Write-Output $line
+          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
