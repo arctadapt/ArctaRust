@@ -97,3 +97,19 @@ function Get-ArctaPalette($Preferences) {
 function Get-ArctaBrush([string]$Value) {
     (New-Object Windows.Media.BrushConverter).ConvertFromString($Value)
 }
+
+# Recolor only trusted, bundled XAML source before loading; never read XAML from preferences.
+function ConvertTo-ArctaThemedMarkup([string]$Markup, $Palette) {
+    $colors = @{
+        '#10141C' = $Palette.Surface; '#151D2A' = $Palette.Panel
+        '#182232' = $Palette.Panel; '#1C2939' = $Palette.Button
+        '#273244' = $Palette.Button; '#172131' = $Palette.Panel
+        '#202B3C' = $Palette.Button; '#20344A' = $Palette.Button
+        '#E8EEF8' = $Palette.Text; '#F0F5FF' = $Palette.Text
+        '#A3B7D2' = $Palette.Muted; '#BDD7F5' = $Palette.Text
+        '#405069' = $Palette.Border; '#30415A' = $Palette.Border
+    }
+    # A single pass prevents replacement values from being replaced a second time.
+    $pattern = ($colors.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    [regex]::Replace($Markup, $pattern, [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $colors[$m.Value] })
+}
