@@ -1,6 +1,6 @@
 //! UI-independent workspace state for a future native desktop frontend.
 use crate::{explorer::{Listing, Navigator}, search::{self, Filter, Index, MAX_RESULTS}};
-use std::{io, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}};
+use std::{io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread::{self, JoinHandle}};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
@@ -10,6 +10,11 @@ pub enum Page {
     Monitor,
     Dock,
     Settings,
+}
+struct NavigationJob {
+    handle: JoinHandle<io::Result<(Navigator, Listing)>>,
+    new_root: bool,
+    cancelled: bool,
 }
 struct SearchJob {
     cancel: Arc<AtomicBool>,
@@ -21,13 +26,14 @@ pub struct Workspace {
     navigator: Option<Navigator>,
     listing: Option<Listing>,
     job: Option<SearchJob>,
+    navigation: Option<NavigationJob>,
     results: Option<Index>,
 }
 impl Workspace {
     pub fn navigator(&self) -> Option<&Navigator> { self.navigator.as_ref() }
     pub fn listing(&self) -> Option<&Listing> { self.listing.as_ref() }
     pub fn results(&self) -> Option<&Index> { self.results.as_ref() }
-    pub fn busy(&self) -> bool { self.job.is_some() }
+    pub fn busy(&self) -> bool { self.job.is_some() || self.navigation.is_some() }
     pub fn select_root(&mut self, path: &Path) -> io::Result<()> {
         if self.busy() { return Err(io::Error::other("Cancel or finish search before changing root")); }
         let nav = Navigator::new(path)?;
@@ -38,12 +44,51 @@ impl Workspace {
         Ok(())
     }
     pub fn browse(&mut self, relative: &Path) -> io::Result<()> {
+        if self.busy() { return Err(io::Error::other("Workspace is busy")); }
         let mut nav = self.navigator.clone().ok_or_else(|| io::Error::other("Choose a root"))?;
         nav.navigate_relative(relative)?;
         let listing = nav.listing()?;
         self.navigator = Some(nav);
         self.listing = Some(listing);
         Ok(())
+    }
+    // Keep filesystem calls off the UI thread. One navigation or search job at a time.
+    pub fn request_root(&mut self, root: PathBuf) -> io::Result<()> {
+        if self.busy() { return Err(io::Error::other("Workspace is busy")); }
+        let handle = thread::Builder::new().name("arcta-navigation".into()).spawn(move || {
+            let nav = Navigator::new(&root)?;
+            let listing = nav.listing()?;
+            Ok((nav, listing))
+        })?;
+        self.navigation = Some(NavigationJob { handle, new_root: true, cancelled: false });
+        Ok(())
+    }
+    pub fn request_browse(&mut self, relative: PathBuf) -> io::Result<()> {
+        if self.busy() { return Err(io::Error::other("Workspace is busy")); }
+        let mut nav = self.navigator.clone().ok_or_else(|| io::Error::other("Choose a root"))?;
+        let handle = thread::Builder::new().name("arcta-navigation".into()).spawn(move || {
+            nav.navigate_relative(&relative)?;
+            let listing = nav.listing()?;
+            Ok((nav, listing))
+        })?;
+        self.navigation = Some(NavigationJob { handle, new_root: false, cancelled: false });
+        Ok(())
+    }
+    // Cancellation discards the pending result; it does not interrupt blocked filesystem I/O.
+    pub fn cancel_navigation(&mut self) {
+        if let Some(job) = &mut self.navigation { job.cancelled = true; }
+    }
+    pub fn poll_navigation(&mut self) -> io::Result<bool> {
+        if !self.navigation.as_ref().is_some_and(|j| j.handle.is_finished()) { return Ok(false); }
+        let Some(job) = self.navigation.take() else { return Ok(false); };
+        let result = job.handle.join().map_err(|_| io::Error::other("Navigation worker failed"))?;
+        if !job.cancelled {
+            let (nav, listing) = result?;
+            self.navigator = Some(nav);
+            self.listing = Some(listing);
+            if job.new_root { self.results = None; }
+        }
+        Ok(true)
     }
     pub fn start_search(&mut self, mut filter: Filter) -> io::Result<()> {
         if self.busy() { return Err(io::Error::other("Search already running")); }
@@ -100,7 +145,22 @@ mod tests {
         impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
         let t = Fixture(root);
         std::fs::write(t.0.join("report.txt"), b"abc").unwrap();
-        w.select_root(&t.0).unwrap();
+        w.request_root(t.0.clone()).unwrap();
+        assert!(w.busy());
+        assert!(w.start_search(Filter::default()).is_err());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !w.poll_navigation().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!w.busy());
+        w.request_browse(PathBuf::new()).unwrap();
+        w.cancel_navigation();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !w.poll_navigation().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(w.listing().unwrap().entries.len(), 1);
         assert!(w.browse(Path::new("..")).is_err());
         assert!(w.start_search(Filter { min: Some(4), max: Some(1), ..Default::default() }).is_err());
