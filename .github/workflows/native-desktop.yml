@@ -18,8 +18,22 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Resolve experimental dependencies
-        run: cargo +1.95.0 generate-lockfile --manifest-path desktop/Cargo.toml
+      - name: Resolve experimental dependencies only if lockfile is absent
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath desktop/Cargo.lock)) {
+            cargo +1.95.0 generate-lockfile --manifest-path desktop/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'Lockfile generation failed' }
+          }
+      - name: Record resolved lockfile for review
+        shell: pwsh
+        run: |
+          $lock = Get-Item -LiteralPath desktop/Cargo.lock
+          if ($lock.Length -gt 512KB) { throw 'Lockfile exceeds review limit' }
+          Write-Output ('LOCK_SHA256=' + (Get-FileHash -LiteralPath $lock.FullName -Algorithm SHA256).Hash)
+          Write-Output 'LOCK_BEGIN'
+          Get-Content -LiteralPath $lock.FullName -Encoding UTF8 | ForEach-Object { Write-Output ('LOCK|' + $_) }
+          Write-Output 'LOCK_END'
       - name: Report resolved dependency graph
         run: cargo +1.95.0 tree --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
       - name: Type-check candidate (no distribution)
