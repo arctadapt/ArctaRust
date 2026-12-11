@@ -15,17 +15,13 @@ struct SearchJob {
     cancel: Arc<AtomicBool>,
     handle: JoinHandle<io::Result<Index>>,
 }
+#[derive(Default)]
 pub struct Workspace {
     pub page: Page,
     navigator: Option<Navigator>,
     listing: Option<Listing>,
     job: Option<SearchJob>,
     results: Option<Index>,
-}
-impl Default for Workspace {
-    fn default() -> Self {
-        Self { page: Page::Explorer, navigator: None, listing: None, job: None, results: None }
-    }
 }
 impl Workspace {
     pub fn navigator(&self) -> Option<&Navigator> { self.navigator.as_ref() }
