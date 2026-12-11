@@ -18,23 +18,7 @@ struct Entry { path: PathBuf, kind: Kind, bytes: Option<u64> }
 #[derive(Debug, Default)]
 struct Listing { entries: Vec<Entry>, skipped: usize, limited: bool }
 
-fn link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    { meta.file_type().is_symlink() }
-}
-
-fn ordinary_dir(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() || link(&meta) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not an ordinary directory"));
-    }
-    Ok(())
-}
+use arctarust::safety::{is_link as link, ordinary_dir, checked_root, checked_directory, read_line_bounded};
 
 fn list(dir: &Path) -> io::Result<Listing> {
     ordinary_dir(dir)?;
@@ -62,16 +46,14 @@ fn list(dir: &Path) -> io::Result<Listing> {
 struct Navigator { root: PathBuf, current: PathBuf }
 impl Navigator {
     fn new(root: &Path) -> io::Result<Self> {
-        ordinary_dir(root)?;
-        let root = root.canonicalize()?;
-        ordinary_dir(&root)?;
+        let root = checked_root(root)?;
         Ok(Self { current: root.clone(), root })
     }
 
     fn validate(&self, path: &Path) -> io::Result<()> {
         let relative = path.strip_prefix(&self.root)
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "Outside selected root"))?;
-        ordinary_dir(&self.root)?;
+        checked_directory(&self.root, path)?;
         let mut checked = self.root.clone();
         for (i, part) in relative.components().enumerate() {
             if i >= MAX_DEPTH || !matches!(part, std::path::Component::Normal(_)) {
@@ -128,13 +110,8 @@ fn json_string(value: &str) -> String {
 // Snapshot protocol: fixed argument, root and relative directory on UTF-8 stdin.
 fn snapshot() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut root = String::new();
-    let mut relative = String::new();
-    input.read_line(&mut root)?;
-    input.read_line(&mut relative)?;
-    let trim_line = |s: String| s.trim_end_matches(['\r', '\n']).to_owned();
-    let root = trim_line(root);
-    let relative = trim_line(relative);
+    let root = read_line_bounded(&mut input, 131072)?;
+    let relative = read_line_bounded(&mut input, 131072)?;
     let mut nav = Navigator::new(Path::new(&root))?;
     for part in Path::new(&relative).components() {
         if !matches!(part, std::path::Component::Normal(_)) {
