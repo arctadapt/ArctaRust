@@ -7,13 +7,15 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
     throw 'Start the GUI from an STA Windows PowerShell session.'
 }
 $project = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $project 'target\debug\arcta-explorer.exe'
+$portable = Join-Path $project 'bin'
+$backendDirectory = if (Test-Path -LiteralPath $portable -PathType Container) { $portable } else { Join-Path $project 'target\debug' }
+$exe = Join-Path $backendDirectory 'arcta-explorer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-    throw 'Build the reviewed Rust backend with cargo build --locked --bin arcta-explorer first.'
+    throw 'Reviewed backend is missing. Build from source in the development VM or verify the portable package.'
 }
 . (Join-Path $PSScriptRoot 'preferences.ps1')
 $palette = Get-ArctaPalette (Read-ArctaPreferences)
-$searchExe = Join-Path $project 'target\debug\arcta-search.exe'
+$searchExe = Join-Path $backendDirectory 'arcta-search.exe'
 $markup = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
