@@ -119,7 +119,44 @@ fn parse(args: Vec<std::ffi::OsString>) -> Result<(PathBuf, Filter), String> {
     }
     Ok((root, f))
 }
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn snapshot() -> Result<(), String> {
+    let mut input = io::stdin().lock();
+    let mut root = String::new();
+    let mut query = String::new();
+    input.read_line(&mut root).map_err(|e| e.to_string())?;
+    input.read_line(&mut query).map_err(|e| e.to_string())?;
+    let root = root.trim_end_matches(['\r','\n']);
+    let query = query.trim_end_matches(['\r','\n']).trim();
+    if root.is_empty() || query.is_empty() || query.len() > 1024 {
+        return Err("Choose a folder and enter a search query (up to 1024 UTF-8 bytes)".into());
+    }
+    let filter = Filter { name: query.to_lowercase(), ..Default::default() };
+    let mut result = index(Path::new(root), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+    result.records.sort_by(|a,b| a.relative.cmp(&b.relative));
+    let total = result.records.iter().filter(|r| filter.matches(r)).count();
+    let entries: Vec<String> = result.records.iter().filter(|r| filter.matches(r)).take(MAX_RESULTS).map(|r|
+        format!("{{\"name\":{},\"kind\":\"File\",\"bytes\":{}}}", json_string(&r.relative.to_string_lossy()), r.bytes)
+    ).collect();
+    println!("{{\"entries\":[{}],\"limited\":{},\"skipped\":{},\"total\":{},\"examined\":{}}}", entries.join(","), result.limited || result.timed_out || total > MAX_RESULTS, result.skipped,total,result.examined);
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--snapshot")) { return snapshot(); }
     let (root, filter) = parse(env::args_os().skip(1).collect())?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&cancelled);
@@ -163,6 +200,10 @@ mod tests {
         fs::write(p.join("Report.TXT"), b"12345").unwrap();
         fs::write(p.join("photo.png"), b"1").unwrap();
         Temp(p)
+    }
+    #[test]
+    fn json_escapes_names() {
+        assert_eq!(json_string("a\"\\\n"), "\"a\\\"\\\\\\u000a\"");
     }
     #[test]
     fn combined_filters() {
