@@ -27,40 +27,14 @@ impl Filter {
 }
 #[derive(Default)]
 struct Index { records: Vec<Record>, examined: usize, skipped: usize, limited: bool, cancelled: bool, timed_out: bool }
-fn link(m: &fs::Metadata) -> bool {
-    #[cfg(windows)] {
-        use std::os::windows::fs::MetadataExt;
-        m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))] { m.file_type().is_symlink() }
-}
-fn ordinary(path: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || link(&m) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Choose an ordinary directory"));
-    }
-    Ok(())
-}
-fn check_dir(root: &Path, dir: &Path) -> io::Result<()> {
-    let relative = dir.strip_prefix(root).map_err(|_| io::Error::other("Outside root"))?;
-    ordinary(root)?;
-    let mut path = root.to_path_buf();
-    for part in relative.components() {
-        if !matches!(part, std::path::Component::Normal(_)) { return Err(io::Error::other("Invalid relative path")); }
-        path.push(part);
-        ordinary(&path)?;
-    }
-    if dir.canonicalize()? != dir { return Err(io::Error::other("Directory changed")); }
-    Ok(())
-}
+use arctarust::safety::{is_link as link, checked_root, checked_directory as check_dir, read_line_bounded};
 fn stop(index: &mut Index, cancelled: &AtomicBool, start: Instant) -> bool {
     index.cancelled = cancelled.load(Ordering::Relaxed);
     index.timed_out = start.elapsed() >= DEADLINE;
     index.cancelled || index.timed_out
 }
 fn index(root: &Path, cancelled: &AtomicBool) -> io::Result<Index> {
-    ordinary(root)?;
-    let root = root.canonicalize()?;
+    let root = checked_root(root)?;
     let mut result = Index::default();
     let mut pending = vec![(root.clone(), 0usize)];
     let start = Instant::now();
@@ -135,17 +109,14 @@ fn json_string(value: &str) -> String {
 }
 fn snapshot() -> Result<(), String> {
     let mut input = io::stdin().lock();
-    let mut root = String::new();
-    let mut query = String::new();
-    input.read_line(&mut root).map_err(|e| e.to_string())?;
-    input.read_line(&mut query).map_err(|e| e.to_string())?;
-    let root = root.trim_end_matches(['\r','\n']);
-    let query = query.trim_end_matches(['\r','\n']).trim();
+    let root = read_line_bounded(&mut input, 131072).map_err(|e| e.to_string())?;
+    let query = read_line_bounded(&mut input, 1024).map_err(|e| e.to_string())?;
+    let query = query.trim();
     if root.is_empty() || query.is_empty() || query.len() > 1024 {
         return Err("Choose a folder and enter a search query (up to 1024 UTF-8 bytes)".into());
     }
     let filter = Filter { name: query.to_lowercase(), ..Default::default() };
-    let mut result = index(Path::new(root), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+    let mut result = index(Path::new(&root), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     result.records.sort_by(|a,b| a.relative.cmp(&b.relative));
     let total = result.records.iter().filter(|r| filter.matches(r)).count();
     let entries: Vec<String> = result.records.iter().filter(|r| filter.matches(r)).take(MAX_RESULTS).map(|r|
