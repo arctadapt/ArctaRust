@@ -71,7 +71,7 @@ function Format-Rate($Value) {
 function Add-Sample($History, $Value, $Line) {
     # Unavailable samples reset the trace instead of displaying a fabricated zero.
     if ($null -eq $Value) { $History.Clear(); $Line.Points.Clear(); return }
-    $History.Add([Math]::Max(0, [Math]::Min(100, [double]$Value)))
+    $History.Add([Math]::Max(0.0, [Math]::Min(100.0, [double]$Value)))
     if ($History.Count -gt 60) { $History.RemoveAt(0) }
     $points = New-Object Windows.Media.PointCollection
     for ($i = 0; $i -lt $History.Count; $i++) {
