@@ -92,6 +92,12 @@ jobs:
           $palette = Get-ArctaPalette $p
           $actual = ConvertTo-ArctaThemedMarkup '#10141C #E8EEF8' $palette
           if ($actual -ne "$($palette.Surface) $($palette.Text)") { throw 'Theme transformation mismatch' }
+      - name: Load WPF preview markup (dark and light)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & powershell.exe -NoProfile -STA -File .\scripts\test-ui-markup.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'WPF markup check failed' }
       - name: Build internal portable QA package (no publication)
         if: runner.os == 'Windows'
         shell: powershell
