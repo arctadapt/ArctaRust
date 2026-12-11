@@ -1,29 +1,43 @@
-# Builds and tests pushes to main and pull requests. Only pushes to main retain the installer artifact.
-name: build
+name: WinRust original security-patch QA
 on:
   push:
-    branches: [main]
+    branches: [security-patch]
   pull_request:
-
+    branches: [security-patch]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          workspaces: |
-            .
-            plugins/rust-search
-      - name: Build all (plugins, payload, installer)
-        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+          persist-credentials: false
+      - name: Build original plugins and patched installer from locked source
+        shell: pwsh
+        run: |
+          & .\scripts\build-all.ps1
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Test rust-search
-        run: cargo test
+        run: cargo test --locked
         working-directory: plugins/rust-search
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with:
-          name: WinRust
-          path: target/release/plugin-launcher.exe
+      - name: Record build hash (not a safety certification)
+        shell: pwsh
+        run: |
+          Get-FileHash -LiteralPath target/release/plugin-launcher.exe -Algorithm SHA256
+      - name: Check Defender availability and scan build when active
+        shell: powershell
+        run: |
+          $status = Get-MpComputerStatus -ErrorAction Stop
+          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled) {
+            throw 'Defender is not active on this runner; security scan cannot be verified.'
+          }
+          $file = (Resolve-Path -LiteralPath target/release/plugin-launcher.exe).Path
+          Start-MpScan -ScanType CustomScan -ScanPath $file -ErrorAction Stop
+          $matches = @(Get-MpThreatDetection | Where-Object { @($_.Resources) -match [regex]::Escape($file) })
+          if ($matches.Count -gt 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            throw 'Installer detection or quarantine; investigate before distribution.'
+          }
+          Write-Output 'No matching detection reported on this runner. Independent review still required.'
