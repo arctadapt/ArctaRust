@@ -3,7 +3,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use an STA Windows PowerShell session.' }
-[xml]$xaml = @'
+. (Join-Path $PSScriptRoot 'preferences.ps1')
+$prefs = Read-ArctaPreferences
+$palette = Get-ArctaPalette $prefs
+$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ArctaRust Dock" Width="510" Height="100"
@@ -48,17 +51,20 @@ if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { throw 'Use an 
         <Button x:Name="Monitor" Content="Monitor" ToolTip="Open ArctaRust System Monitor"/>
         <Button x:Name="WindowsFiles" Content="Windows files"/>
         <Button x:Name="Notepad" Content="Notepad"/>
+        <Button x:Name="Settings" Content="Settings"/>
       </StackPanel>
     </Grid>
   </Border>
 </Window>
 '@
-$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$alpha = '{0:X2}' -f [int][Math]::Round(255 * $prefs.DockOpacity / 100)
+$xaml = $xaml.Replace('#ED172131', ('#' + $alpha + $palette.Panel.Substring(1))).Replace('#EDF4FF',$palette.Text).Replace('#27364A',$palette.Button).Replace('#53647E',$palette.Border).Replace('#BED1E8',$palette.Muted).Replace('#405775',$palette.Accent)
+$window = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$xaml)))
 $ui = @{}
-foreach ($name in 'Close','Position','Compact','Clock','Launchers','Explorer','Monitor','WindowsFiles','Notepad') {
+foreach ($name in 'Close','Position','Compact','Clock','Launchers','Explorer','Monitor','WindowsFiles','Notepad','Settings') {
     $ui[$name] = $window.FindName($name)
 }
-$state = @{ Top = $false; Compact = $false }
+$state = @{ Top = ($prefs.DockPosition -eq 'Top'); Compact = $prefs.DockCompact }
 # Only fixed, local applications; never read a command from a configuration file or input box.
 $system = [Environment]::SystemDirectory
 $ps = Join-Path $PSHOME 'powershell.exe'
@@ -83,7 +89,7 @@ function Launch-Preview([string]$Name) {
 }
 function Place-Dock {
     $area = [Windows.SystemParameters]::WorkArea
-    $window.Width = [Math]::Min(510.0, [Math]::Max(100.0, $area.Width - 24.0))
+    $window.Width = [Math]::Min([double]$prefs.DockWidth, [Math]::Max(100.0, $area.Width - 24.0))
     $window.Left = $area.Left + ($area.Width - $window.Width) / 2
     $window.Top = if ($state.Top) { $area.Top + 12 } else { $area.Bottom - $window.Height - 12 }
 }
@@ -99,6 +105,7 @@ $timer.Interval = [TimeSpan]::FromSeconds(2)
 $timer.Add_Tick({ Update-Clock })
 $ui.Explorer.Add_Click({ Launch-Preview 'explorer-gui.ps1' })
 $ui.Monitor.Add_Click({ Launch-Preview 'monitor-gui.ps1' })
+$ui.Settings.Add_Click({ Launch-Preview 'settings-gui.ps1' })
 $ui.WindowsFiles.Add_Click({ Launch-Local (Join-Path $env:WINDIR 'explorer.exe') })
 $ui.Notepad.Add_Click({ Launch-Local (Join-Path $system 'notepad.exe') })
 $ui.Close.Add_Click({ $window.Close() })
@@ -111,6 +118,11 @@ $ui.Compact.Add_Click({
     Place-Dock
 })
 $window.Add_Closing({ $timer.Stop() })
+if ($state.Compact) {
+    $ui.Launchers.Visibility = 'Collapsed'
+    $ui.Compact.Content = 'Expand'
+    $window.Height = 48
+}
 Update-Clock
 Place-Dock
 $timer.Start()
