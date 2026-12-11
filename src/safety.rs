@@ -82,6 +82,24 @@ mod tests {
         assert!(read_line_bounded(&mut &b"a\0\n"[..], 3).is_err());
         assert_eq!(read_line_bounded(&mut &b"\n"[..], 3).unwrap(), "");
     }
+    #[cfg(windows)]
+    #[test]
+    fn rejects_unc_and_device_prefixes() {
+        assert!(validate_drive(Path::new(r"\\server\share")).is_err());
+        assert!(validate_drive(Path::new(r"\\.\PhysicalDrive0")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_linked_ancestor() {
+        let base = std::env::temp_dir().join(format!("arcta-safety-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&base).unwrap();
+        let actual = base.join("actual");
+        fs::create_dir_all(actual.join("child")).unwrap();
+        std::os::unix::fs::symlink(&actual, base.join("alias")).unwrap();
+        let rejected = checked_root(&base.join("alias").join("child")).is_err();
+        fs::remove_dir_all(&base).unwrap();
+        assert!(rejected);
+    }
     #[test]
     fn rejects_parent_component() {
         let path = std::env::current_dir().unwrap().join("..");
