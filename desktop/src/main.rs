@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 // Experimental desktop frontend. Not included in the portable QA package.
 mod telemetry;
+mod storage;
 
 use arctarust::{
     explorer::Kind,
@@ -23,11 +24,24 @@ struct Desktop {
     provider: Option<Provider>,
     sample: Option<SampleJob>,
     next_sample: Instant,
+    preferences_path: Option<PathBuf>,
+    preferences_status: String,
 }
 impl Default for Desktop {
     fn default() -> Self {
+        let mut workspace = Workspace::default();
+        let (preferences_path, preferences_status) = match storage::path() {
+            Ok(path) => {
+                let status = match storage::load(&path) {
+                    Ok(p) => { workspace.preferences = p; "Local preferences loaded.".into() }
+                    Err(e) => format!("Using defaults: {e}"),
+                };
+                (Some(path), status)
+            }
+            Err(e) => (None, format!("Preferences unavailable: {e}")),
+        };
         Self {
-            workspace: Workspace::default(), root: String::new(), query: String::new(),
+            workspace, preferences_path, preferences_status, root: String::new(), query: String::new(),
             extension: String::new(), status: "Choose a local folder to begin.".into(),
             provider: Some(Provider::new()), sample: None, next_sample: Instant::now(),
         }
@@ -189,7 +203,7 @@ impl Desktop {
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Preferences");
-        ui.label("Preview settings are held in memory. Disk storage is not connected.");
+        ui.label("Preferences are local to this native preview. Save explicitly to apply after restart.");
         let p = &mut self.workspace.preferences;
         ui.horizontal(|ui| {
             for theme in [Theme::Dark, Theme::Light, Theme::System] {
@@ -211,7 +225,19 @@ impl Desktop {
         let mut width = p.dock_width();
         if ui.add(egui::Slider::new(&mut width, 510..=720).text("Dock width")).changed() { let _ = p.set_dock_width(width); }
         ui.checkbox(&mut p.dock_compact, "Start dock collapsed");
-        if ui.button("Reset defaults").clicked() { p.reset(); }
+        if ui.button("Reset defaults").clicked() {
+            p.reset();
+            self.preferences_status = "Defaults restored in memory; save to keep them.".into();
+        }
+        if ui.add_enabled(self.preferences_path.is_some(), egui::Button::new("Save preferences")).clicked() {
+            if let Some(path) = &self.preferences_path {
+                self.preferences_status = match storage::save(path, *p) {
+                    Ok(()) => "Preferences saved.".into(),
+                    Err(e) => format!("Save failed: {e}"),
+                };
+            }
+        }
+        ui.label(&self.preferences_status);
         ui.label("Dock and accent controls are not yet connected to native rendering.");
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
