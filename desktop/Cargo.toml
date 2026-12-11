@@ -8,4 +8,4 @@ publish = false
 [dependencies]
 arctarust = { path = ".." }
 eframe = { version = "=0.38.0", default-features = false, features = ["glow", "default_fonts"] }
-sysinfo = { version = "=0.40.5", default-features = false, features = ["system"] }
+sysinfo = { version = "=0.40.5", default-features = false, features = ["system", "disk", "network"] }
