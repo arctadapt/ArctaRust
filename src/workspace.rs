@@ -24,6 +24,7 @@ struct SearchJob {
 pub struct Workspace {
     pub page: Page,
     pub preferences: crate::preferences::Preferences,
+    pub monitor: crate::monitor::MonitorState,
     navigator: Option<Navigator>,
     listing: Option<Listing>,
     job: Option<SearchJob>,
