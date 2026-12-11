@@ -11,7 +11,10 @@ $exe = Join-Path $project 'target\debug\arcta-explorer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw 'Build the reviewed Rust backend with cargo build --locked --bin arcta-explorer first.'
 }
-[xml]$markup = @'
+. (Join-Path $PSScriptRoot 'preferences.ps1')
+$palette = Get-ArctaPalette (Read-ArctaPreferences)
+$searchExe = Join-Path $project 'target\debug\arcta-search.exe'
+$markup = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ArctaRust Explorer — Preview" Width="1040" Height="680"
@@ -61,6 +64,8 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
       <DockPanel Grid.Row="1" Margin="0,0,0,12">
         <Button x:Name="Up" Content="↑ Up" DockPanel.Dock="Left"/>
         <Button x:Name="Refresh" Content="Refresh" DockPanel.Dock="Left"/>
+        <Button x:Name="TreeSearch" Content="Search tree" DockPanel.Dock="Left"/>
+        <Button x:Name="Cancel" Content="Cancel" DockPanel.Dock="Left" IsEnabled="False"/>
         <TextBox x:Name="Search" ToolTip="Filter names in the current folder" DockPanel.Dock="Right" Width="220"/>
         <TextBlock x:Name="Crumb" Text="Choose a local folder" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="4,0,12,0"/>
       </DockPanel>
@@ -85,15 +90,15 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
   </Grid>
 </Window>
 '@
-$reader = New-Object System.Xml.XmlNodeReader $markup
+$reader = New-Object System.Xml.XmlNodeReader ([xml](ConvertTo-ArctaThemedMarkup $markup $palette))
 $window = [Windows.Markup.XamlReader]::Load($reader)
 $ui = @{}
-foreach ($name in 'Choose','Home','Up','Refresh','Search','Crumb','Status','Files','Prev','Next','PageLabel') {
+foreach ($name in 'Choose','Home','Up','Refresh','Search','Crumb','Status','Files','Prev','Next','PageLabel','TreeSearch','Cancel') {
     $ui[$name] = $window.FindName($name)
 }
 $state = @{
     Root = ''; Relative = ''; Entries = @(); Page = 0; Limited = $false; Skipped = 0
-    Pending = $null
+    Pending = $null; Mode = 'Folder'; Query = ''; Total = 0
 }
 $pageSize = 25
 $timer = New-Object Windows.Threading.DispatcherTimer
@@ -107,13 +112,16 @@ function Set-Controls {
     $ui.Refresh.IsEnabled = $ready
     $ui.Files.IsEnabled = $ready
     $ui.Search.IsEnabled = $ready
+    $ui.TreeSearch.IsEnabled = $ready -and (Test-Path -LiteralPath $searchExe -PathType Leaf)
+    $ui.Cancel.IsEnabled = $null -ne $state.Pending
+    $ui.TreeSearch.BorderBrush = Get-ArctaBrush $palette.Accent
     if (-not $ready) {
         $ui.Prev.IsEnabled = $false
         $ui.Next.IsEnabled = $false
     }
 }
 function Render-Listing {
-    $filter = $ui.Search.Text
+    $filter = if ($state.Mode -eq 'Search') { '' } else { $ui.Search.Text }
     $items = @($state.Entries | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
     $pages = [Math]::Max(1, [int][Math]::Ceiling($items.Count / $pageSize))
     $state.Page = [Math]::Min($state.Page, $pages - 1)
@@ -121,13 +129,16 @@ function Render-Listing {
     $ui.PageLabel.Text = "Page $($state.Page + 1) / $pages"
     $ui.Crumb.Text = if ($state.Relative) { Join-Path $state.Root $state.Relative } else { $state.Root }
     $note = if ($state.Limited -or $state.Skipped) { ' · Partial listing' } else { '' }
-    $ui.Status.Text = "$($items.Count) visible / $($state.Entries.Count) loaded$note"
+    if ($state.Mode -eq 'Search') {
+        $ui.Crumb.Text = "Search: $($state.Root)"
+        $ui.Status.Text = "Search '$($state.Query)' · $($state.Entries.Count) shown / $($state.Total) found$note · Refresh to browse"
+    } else { $ui.Status.Text = "$($items.Count) visible / $($state.Entries.Count) loaded$note" }
     Set-Controls
     $ready = $null -eq $state.Pending -and $state.Root -ne ''
     $ui.Prev.IsEnabled = $ready -and $state.Page -gt 0
     $ui.Next.IsEnabled = $ready -and ($state.Page + 1) -lt $pages
 }
-function Start-Snapshot([string]$Root, [string]$Relative) {
+function Start-Snapshot([string]$Root, [string]$Relative, [string]$Mode = 'Folder', [string]$Query = '') {
     if ($null -ne $state.Pending) { return }
     if (-not $Root -or $Root.Contains("`n") -or $Root.Contains("`r") -or $Relative.Contains("`n") -or $Relative.Contains("`r")) {
         $ui.Status.Text = 'Invalid folder.'
@@ -135,7 +146,7 @@ function Start-Snapshot([string]$Root, [string]$Relative) {
     }
     $p = New-Object Diagnostics.Process
     try {
-        $p.StartInfo.FileName = $exe
+        $p.StartInfo.FileName = if ($Mode -eq 'Search') { $searchExe } else { $exe }
         $p.StartInfo.Arguments = '--snapshot'
         $p.StartInfo.WorkingDirectory = $project
         $p.StartInfo.UseShellExecute = $false
@@ -149,14 +160,15 @@ function Start-Snapshot([string]$Root, [string]$Relative) {
         if (-not $p.Start()) { throw 'Backend failed to start.' }
         $stdout = $p.StandardOutput.ReadToEndAsync()
         $stderr = $p.StandardError.ReadToEndAsync()
-        $bytes = $utf8.GetBytes($Root + "`n" + $Relative + "`n")
+        $payload = if ($Mode -eq 'Search') { $Query } else { $Relative }
+        $bytes = $utf8.GetBytes($Root + "`n" + $payload + "`n")
         $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $p.StandardInput.Close()
         $state.Pending = @{
             Process = $p; Out = $stdout; Err = $stderr; Root = $Root
-            Relative = $Relative; Started = [DateTime]::UtcNow
+            Relative = $Relative; Mode = $Mode; Query = $Query; Started = [DateTime]::UtcNow
         }
-        $ui.Status.Text = 'Reading folder metadata…'
+        $ui.Status.Text = if ($Mode -eq 'Search') { 'Searching selected root…' } else { 'Reading folder metadata…' }
         Set-Controls
         $timer.Start()
     } catch {
@@ -172,7 +184,8 @@ $timer.Add_Tick({
     if ($null -eq $job) { $timer.Stop(); return }
     $p = $job.Process
     try {
-        if (([DateTime]::UtcNow - $job.Started).TotalSeconds -gt 15) {
+        $limit = if ($job.Mode -eq 'Search') { 20 } else { 15 }
+        if (([DateTime]::UtcNow - $job.Started).TotalSeconds -gt $limit) {
             if (-not $p.HasExited) { $p.Kill() }
             throw 'Folder listing timed out.'
         }
@@ -181,6 +194,9 @@ $timer.Add_Tick({
         $data = $job.Out.GetAwaiter().GetResult() | ConvertFrom-Json
         $state.Root = $job.Root
         $state.Relative = $job.Relative
+        $state.Mode = $job.Mode
+        $state.Query = $job.Query
+        $state.Total = if ($job.Mode -eq 'Search') { [int]$data.total } else { @($data.entries).Count }
         $state.Entries = @($data.entries)
         $state.Limited = [bool]$data.limited
         $state.Skipped = [int]$data.skipped
@@ -221,12 +237,35 @@ $ui.Up.Add_Click({
     }
 })
 $ui.Refresh.Add_Click({ Start-Snapshot $state.Root $state.Relative })
+$ui.TreeSearch.Add_Click({
+    $query = $ui.Search.Text.Trim()
+    if (-not $query -or $query.Contains([char]10) -or $query.Contains([char]13) -or [Text.Encoding]::UTF8.GetByteCount($query) -gt 1024) {
+        $ui.Status.Text = 'Enter a search name (up to 1024 UTF-8 bytes).'
+        return
+    }
+    Start-Snapshot $state.Root $state.Relative 'Search' $query
+})
+$ui.Cancel.Add_Click({
+    if ($null -eq $state.Pending) { return }
+    $p = $state.Pending.Process
+    try {
+        if (-not $p.HasExited) { $p.Kill() }
+    } catch {
+        $ui.Status.Text = 'Cancellation unavailable; waiting for timeout.'
+        return
+    }
+    $timer.Stop()
+    $p.Dispose()
+    $state.Pending = $null
+    Render-Listing
+    $ui.Status.Text = 'Cancelled; previous results retained.'
+})
 $ui.Search.Add_TextChanged({ $state.Page = 0; Render-Listing })
 $ui.Prev.Add_Click({ $state.Page = [Math]::Max(0, $state.Page - 1); Render-Listing })
 $ui.Next.Add_Click({ $state.Page++; Render-Listing })
 $ui.Files.Add_MouseDoubleClick({
     $e = $ui.Files.SelectedItem
-    if ($null -ne $e -and $e.kind -eq 'Directory') {
+    if ($state.Mode -eq 'Folder' -and $null -ne $e -and $e.kind -eq 'Directory') {
         $relative = if ($state.Relative) { Join-Path $state.Relative $e.name } else { $e.name }
         Start-Snapshot $state.Root $relative
     }
