@@ -24,3 +24,5 @@ jobs:
         run: cargo +1.95.0 tree --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
       - name: Type-check candidate (no distribution)
         run: cargo +1.95.0 check --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Test native telemetry logic (no distribution)
+        run: cargo +1.95.0 test --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
