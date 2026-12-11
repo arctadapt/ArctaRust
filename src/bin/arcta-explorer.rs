@@ -18,7 +18,7 @@ struct Entry { path: PathBuf, kind: Kind, bytes: Option<u64> }
 #[derive(Debug, Default)]
 struct Listing { entries: Vec<Entry>, skipped: usize, limited: bool }
 
-use arctarust::safety::{is_link as link, ordinary_dir, checked_root, checked_directory, read_line_bounded};
+use arctarust::safety::{is_link as link, ordinary_dir, checked_root, checked_directory, read_line_bounded, read_root_line};
 
 fn list(dir: &Path) -> io::Result<Listing> {
     ordinary_dir(dir)?;
@@ -110,7 +110,7 @@ fn json_string(value: &str) -> String {
 // Snapshot protocol: fixed argument, root and relative directory on UTF-8 stdin.
 fn snapshot() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let root = read_line_bounded(&mut input, 131072)?;
+    let root = read_root_line(&mut input)?;
     let relative = read_line_bounded(&mut input, 131072)?;
     let mut nav = Navigator::new(Path::new(&root))?;
     for part in Path::new(&relative).components() {
