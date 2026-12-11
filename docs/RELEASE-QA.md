@@ -9,3 +9,7 @@ Use a disposable Windows x64 development VM, with Microsoft Defender and existin
 Record the following against the exact commit: all Rust tests and Clippy, Windows protocol smoke tests, WPF interactive tests (Explorer, Search, Monitor, Dock, Settings), preferences save/reset, Unicode filenames, junctions, resource usage and unexpected filesystem/network/registry activity. Verify the manifest and ZIP hash via a trusted channel. Scan the resulting files with Defender without exclusions. Investigate any detections. No production approval until all gates are passed, code provenance and signing are established, and the remaining security findings are resolved.
 
 No executable or ZIP has been published by adding this script. Native Rust UI and single-window integration are still incomplete.
+
+## Automated regression checks
+
+CI now builds the internal archive and verifies its checksum, expected commit, metadata, allowed file list and each entry's SHA-256 without extracting or executing entries. It also tests preference creation/replacement and malformed/oversize JSON fallback inside a disposable fixture. The WPF markup check loads bundled XAML and checks named controls for both theme palettes without displaying windows or launching modules. These tests do not exercise UI event handlers, accessibility, real GPU telemetry, or user interaction. The internal archive is not uploaded to Releases. Interactive standard-user Windows VM testing and Defender validation remain mandatory.
