@@ -142,7 +142,7 @@ impl Desktop {
     }
     fn monitor(&self, ui: &mut egui::Ui) {
         ui.heading("System Monitor");
-        ui.label("Read-only local CPU, RAM and uptime. Other metrics are not connected.");
+        ui.label("Read-only local CPU, RAM, uptime and process metadata. Disk, network and GPU are not connected.");
         if let Some(s) = self.workspace.monitor.latest() {
             for (name, value) in [("CPU", s.cpu_percent), ("Memory", s.memory_percent())] {
                 ui.label(name);
@@ -152,6 +152,21 @@ impl Desktop {
             }
             if let Some(seconds) = s.uptime_seconds { ui.label(format!("Uptime: {} min", seconds / 60)); }
             ui.label(format!("History: {} samples", self.workspace.monitor.history().len()));
+            ui.separator();
+            ui.heading("Processes · top 100 by memory");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("process-grid").striped(true).show(ui, |ui| {
+                    for title in ["Name", "PID", "CPU %", "Memory MiB"] { ui.strong(title); }
+                    ui.end_row();
+                    for p in &s.processes {
+                        ui.label(&p.name);
+                        ui.label(p.pid.to_string());
+                        ui.label(p.cpu_percent.map_or_else(|| "N/A".into(), |v| format!("{v:.1}")));
+                        ui.label(p.working_set_bytes.map_or_else(|| "N/A".into(), |v| format!("{:.1}", v as f64 / 1048576.0)));
+                        ui.end_row();
+                    }
+                });
+            });
         } else {
             ui.label("Collecting first sample…");
         }
