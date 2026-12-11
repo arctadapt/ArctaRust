@@ -3,6 +3,8 @@
 mod telemetry;
 mod storage;
 mod monitor_view;
+mod theme;
+mod dock;
 
 use arctarust::{
     explorer::Kind,
@@ -27,6 +29,7 @@ struct Desktop {
     next_sample: Instant,
     preferences_path: Option<PathBuf>,
     preferences_status: String,
+    dock: dock::DockState,
 }
 impl Default for Desktop {
     fn default() -> Self {
@@ -42,7 +45,8 @@ impl Default for Desktop {
             Err(e) => (None, format!("Preferences unavailable: {e}")),
         };
         Self {
-            workspace, preferences_path, preferences_status, root: String::new(), query: String::new(),
+            workspace, preferences_path, preferences_status,
+            dock: dock::DockState::default(), root: String::new(), query: String::new(),
             extension: String::new(), status: "Choose a local folder to begin.".into(),
             provider: Some(Provider::new()), sample: None, next_sample: Instant::now(),
         }
@@ -192,15 +196,11 @@ impl Desktop {
             }
         }
         ui.label(&self.preferences_status);
-        ui.label("Dock and accent controls are not yet connected to native rendering.");
+        ui.label("Dock settings apply to the optional companion viewport. Opacity controls tint, not window transparency.");
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
         self.poll();
-        match self.workspace.preferences.theme {
-            Theme::Dark => ui.ctx().set_theme(egui::Theme::Dark),
-            Theme::Light => ui.ctx().set_theme(egui::Theme::Light),
-            Theme::System => ui.ctx().set_theme(egui::ThemePreference::System),
-        }
+        theme::apply(ui, self.workspace.preferences);
         ui.heading("ArctaRust");
         ui.label("Native desktop preview — not for production");
         ui.horizontal_wrapped(|ui| {
@@ -219,8 +219,20 @@ impl Desktop {
             Page::Explorer => self.explorer(ui),
             Page::Search => self.search(ui),
             Page::Monitor => monitor_view::render(ui, &self.workspace.monitor),
-            Page::Dock => { ui.heading("Dock"); ui.label("Native dock is not implemented. Windows taskbar is unchanged."); }
+            Page::Dock => {
+                ui.heading("Companion Dock");
+                ui.label("Optional companion window. Windows taskbar remains unchanged.");
+                if ui.button(if self.dock.open { "Close dock" } else { "Open dock" }).clicked() {
+                    if self.dock.open { self.dock.open = false; }
+                    else { self.dock.open(self.workspace.preferences); }
+                }
+                ui.label("Position is relative to the workspace; opacity adjusts panel tint.");
+            }
             Page::Settings => self.settings(ui),
+        }
+        if let Some(page) = self.dock.render(ui.ctx(), self.workspace.preferences) {
+            self.workspace.page = page;
+            ui.ctx().request_repaint();
         }
         if self.workspace.busy() || self.sample.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
