@@ -66,25 +66,7 @@ fn sweep() {
 
 /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
 pub(crate) fn autoupdate() -> Result<String, String> {
-    sweep();
-    let work = home().join("update"); // under Program Files: a normal user cannot swap a file between check and copy
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let r = check(&work);
-    let own = from_self(&work);
-    let _ = fs::remove_dir_all(&work);
-    for r in [&r, &own] {
-        match r {
-            Ok(m) if m.is_empty() => {}
-            Ok(m) => log(&format!("autoupdate: {m}")),
-            Err(e) => log(&tf!("autoupdate: ОШИБКА {e}", "autoupdate: ERROR {e}", ja: "自動更新: エラー {e}", pt: "autoupdate: ERRO {e}", zh: "autoupdate: 错误 {e}")),
-        }
-    }
-    // a new WinRust.exe was swapped in: it brings its plugins now (from_self), not at the next daily run
-    if r.as_ref().is_ok_and(|m| m.contains("WinRust.exe")) {
-        let _ = std::process::Command::new(self_exe()).arg("autoupdate").spawn();
-    }
-    r.and(own)
+    Err("Automatic upstream updates are disabled for this security patch.".into())
 }
 
 /// A release may ship WinRust.exe alone (the plugins ride inside it). Once the auto-updater has put such a release in
@@ -127,18 +109,8 @@ pub(crate) fn current() -> &'static str {
 
 /// Asks GitHub for the latest signed manifest (only to compare versions, nothing is installed); remembers a newer one in `NEWER`.
 pub(crate) fn look_for_update() -> Option<String> {
-    let work = env::temp_dir().join(format!("winrust-vercheck-{}", std::process::id()));
-    fs::create_dir_all(&work).ok()?;
-    let r = (|| {
-        let (mt, ms) = (work.join("manifest.txt"), work.join("manifest.sig"));
-        fetch(&format!("{BASE}/latest/download/manifest.txt"), &mt).ok()?;
-        fetch(&format!("{BASE}/latest/download/manifest.sig"), &ms).ok()?;
-        let m = verify(&fs::read(&mt).ok()?, &fs::read_to_string(&ms).ok()?, KEY).ok()?;
-        (ver(&m.version)? > ver(current())?).then_some(m.version)
-    })();
-    let _ = fs::remove_dir_all(&work);
-    *NEWER.lock().unwrap() = r.clone();
-    r
+    *NEWER.lock().unwrap() = None;
+    None
 }
 
 fn check(work: &Path) -> Result<String, String> {
@@ -208,13 +180,7 @@ fn enable() -> Result<(), String> {
     for (name, kind, data) in vals {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
-    // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
-    let task = format!(
-        "$a=New-ScheduledTaskAction -Execute '{}' -Argument autoupdate; \
-         $t=@((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Daily -At 12:00 -RandomDelay (New-TimeSpan -Hours 4))); $t[0].Delay='PT5M'; \
-         Register-ScheduledTask -TaskName {TASK} -Force -Action $a -Trigger $t -Principal (New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest) \
-         -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)) | Out-Null",
-        self_exe().display()
-    );
-    run("powershell", &["-NoProfile", "-Command", &task])
+    // Keep the Installed Apps entry, but do not create an elevated background updater.
+    let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);
+    Ok(())
 }
