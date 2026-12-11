@@ -142,7 +142,7 @@ impl Desktop {
     }
     fn monitor(&self, ui: &mut egui::Ui) {
         ui.heading("System Monitor");
-        ui.label("Read-only local CPU, RAM, uptime and process metadata. Disk, network and GPU are not connected.");
+        ui.label("Read-only local performance metrics. Unsupported counters are shown as N/A.");
         if let Some(s) = self.workspace.monitor.latest() {
             for (name, value) in [("CPU", s.cpu_percent), ("Memory", s.memory_percent())] {
                 ui.label(name);
@@ -152,6 +152,22 @@ impl Desktop {
             }
             if let Some(seconds) = s.uptime_seconds { ui.label(format!("Uptime: {} min", seconds / 60)); }
             ui.label(format!("History: {} samples", self.workspace.monitor.history().len()));
+            ui.separator();
+            egui::Grid::new("io-metrics").show(ui, |ui| {
+                for (name, rate) in [
+                    ("Disk read (reported volumes)", s.disk_read_bytes_sec),
+                    ("Disk write (reported volumes)", s.disk_write_bytes_sec),
+                    ("Network receive", s.network_rx_bytes_sec),
+                    ("Network transmit", s.network_tx_bytes_sec),
+                ] {
+                    ui.label(name);
+                    ui.label(rate.map_or_else(|| "N/A".into(), |v| format!("{:.2} MiB/s", v as f64 / 1048576.0)));
+                    ui.end_row();
+                }
+                ui.label("GPU");
+                ui.label("N/A — provider pending");
+                ui.end_row();
+            });
             ui.separator();
             ui.heading("Processes · top 100 by memory");
             egui::ScrollArea::vertical().show(ui, |ui| {
