@@ -27,7 +27,7 @@ impl Filter {
 }
 #[derive(Default)]
 struct Index { records: Vec<Record>, examined: usize, skipped: usize, limited: bool, cancelled: bool, timed_out: bool }
-use arctarust::safety::{is_link as link, checked_root, checked_directory as check_dir, read_line_bounded};
+use arctarust::safety::{is_link as link, checked_root, checked_directory as check_dir, read_line_bounded, read_root_line};
 fn stop(index: &mut Index, cancelled: &AtomicBool, start: Instant) -> bool {
     index.cancelled = cancelled.load(Ordering::Relaxed);
     index.timed_out = start.elapsed() >= DEADLINE;
@@ -109,7 +109,7 @@ fn json_string(value: &str) -> String {
 }
 fn snapshot() -> Result<(), String> {
     let mut input = io::stdin().lock();
-    let root = read_line_bounded(&mut input, 131072).map_err(|e| e.to_string())?;
+    let root = read_root_line(&mut input).map_err(|e| e.to_string())?;
     let query = read_line_bounded(&mut input, 1024).map_err(|e| e.to_string())?;
     let query = query.trim();
     if root.is_empty() || query.is_empty() || query.len() > 1024 {
