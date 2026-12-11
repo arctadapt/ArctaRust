@@ -75,7 +75,7 @@ function Save-ArctaPreferences($Value) {
         try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush() } finally { $stream.Dispose() }
         Assert-ArctaOrdinaryPath $dir
         Assert-ArctaOrdinaryPath $path
-        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp,$path,$null) }
+        if ([IO.File]::Exists($path)) { [IO.File]::Replace($temp,$path,[System.Management.Automation.Language.NullString]::Value) }
         else { [IO.File]::Move($temp,$path) }
     } finally { if ($created -and [IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
 }
