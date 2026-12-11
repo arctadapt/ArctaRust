@@ -1,0 +1,26 @@
+name: Native desktop candidate CI
+on:
+  push:
+    branches: [security-first]
+    paths:
+      - 'desktop/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - '.github/workflows/native-desktop.yml'
+permissions:
+  contents: read
+jobs:
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Resolve experimental dependencies
+        run: cargo +1.95.0 generate-lockfile --manifest-path desktop/Cargo.toml
+      - name: Report resolved dependency graph
+        run: cargo +1.95.0 tree --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Type-check candidate (no distribution)
+        run: cargo +1.95.0 check --locked --manifest-path desktop/Cargo.toml --target x86_64-pc-windows-msvc
