@@ -26,13 +26,38 @@ jobs:
       - name: Record build hash (not a safety certification)
         shell: pwsh
         run: |
-          Get-FileHash -LiteralPath target/release/plugin-launcher.exe -Algorithm SHA256
+          $hash = Get-FileHash -LiteralPath target/release/plugin-launcher.exe -Algorithm SHA256
+          $hash
+          'Build and unit tests: PASSED' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          ("Installer SHA256: " + $hash.Hash) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
       - name: Check Defender availability and scan build when active
         shell: powershell
         run: |
-          $status = Get-MpComputerStatus -ErrorAction Stop
-          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled) {
-            throw 'Defender is not active on this runner; security scan cannot be verified.'
+          $ErrorActionPreference = 'Stop'
+          try {
+            $status = Get-MpComputerStatus
+            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled) {
+              # Request normal protective settings on this disposable CI VM only.
+              # Do not override group policy, tamper protection or exclusions.
+              $service = Get-Service -Name WinDefend
+              if ($service.Status -ne 'Running') {
+                Start-Service -Name WinDefend
+              }
+              Set-MpPreference -DisableRealtimeMonitoring $false
+              $status = Get-MpComputerStatus
+            }
+            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled) {
+              throw 'Defender is not active on this runner.'
+            }
+            Update-MpSignature
+            $status = Get-MpComputerStatus
+            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled) {
+              throw 'Defender protection unavailable after update.'
+            }
+            $status | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+          } catch {
+            'Antivirus verification: BLOCKED (runner protection unavailable or update failed). No release approved.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            throw
           }
           $file = (Resolve-Path -LiteralPath target/release/plugin-launcher.exe).Path
           Start-MpScan -ScanType CustomScan -ScanPath $file -ErrorAction Stop
@@ -40,4 +65,4 @@ jobs:
           if ($matches.Count -gt 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw 'Installer detection or quarantine; investigate before distribution.'
           }
-          Write-Output 'No matching detection reported on this runner. Independent review still required.'
+          'Antivirus verification: no matching detection reported by this scan. Independent review still required.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
