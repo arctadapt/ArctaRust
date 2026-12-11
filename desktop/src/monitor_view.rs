@@ -13,6 +13,7 @@ pub fn render(ui: &mut egui::Ui, state: &MonitorState) {
                 } else { ui.label("N/A"); }
             }
             if let Some(seconds) = s.uptime_seconds { ui.label(format!("Uptime: {} min", seconds / 60)); }
+            history_graph(ui, state);
             ui.label(format!("History: {} samples", state.history().len()));
             ui.separator();
             egui::Grid::new("io-metrics").show(ui, |ui| {
@@ -49,3 +50,32 @@ pub fn render(ui: &mut egui::Ui, state: &MonitorState) {
             ui.label("Collecting first sample…");
         }
     }
+
+fn history_graph(ui: &mut egui::Ui, state: &MonitorState) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 100.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 8.0, ui.visuals().faint_bg_color);
+    for fraction in [0.25, 0.5, 0.75] {
+        let y = rect.bottom() - rect.height() * fraction;
+        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], ui.visuals().widgets.noninteractive.bg_stroke);
+    }
+    let len = state.history().len();
+    let stride = rect.width() / (arctarust::monitor::MAX_HISTORY - 1) as f32;
+    for (cpu, color) in [(true, egui::Color32::from_rgb(72,142,227)), (false, egui::Color32::from_rgb(44,160,117))] {
+        let mut previous = None;
+        for (i, sample) in state.history().iter().enumerate() {
+            let value = if cpu { sample.cpu_percent } else { sample.memory_percent };
+            let Some(value) = value else { previous = None; continue; };
+            let x = rect.right() - (len - 1 - i) as f32 * stride;
+            let point = egui::pos2(x, rect.bottom() - rect.height() * value / 100.0);
+            if let Some(from) = previous { painter.line_segment([from,point], egui::Stroke::new(2.0,color)); }
+            previous = Some(point);
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.colored_label(egui::Color32::from_rgb(72,142,227), "CPU");
+        ui.colored_label(egui::Color32::from_rgb(44,160,117), "Memory");
+        ui.label("0–100% · up to 60 samples");
+    });
+}
