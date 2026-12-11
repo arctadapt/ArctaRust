@@ -11,7 +11,7 @@ const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Side(usize),
     Row(usize),
@@ -452,6 +452,8 @@ unsafe fn content_h(h: HWND) -> i32 {
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
         (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        HITS.set(Vec::new());
+        HOVER.set(None);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -468,6 +470,8 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     if IsWindow(h) == 0 {
         return; // the action closed the window
     }
+    HITS.set(Vec::new());
+    HOVER.set(None);
     SetWindowTextW(h, wide(title()).as_ptr()); // the language may have changed
     frame(h);
     InvalidateRect(h, null(), 0);
@@ -522,8 +526,31 @@ unsafe fn key(h: HWND, vk: u16) {
     InvalidateRect(h, null(), 0);
 }
 
+/// A specific choice chip must win over its enclosing row, independent of draw order.
+fn hit_at(hits: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
+    let mut row = None;
+    for (r, target) in hits.iter().rev() {
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            if matches!(target, Hit::Chip(..)) {
+                return Some(*target);
+            }
+            if row.is_none() { row = Some(*target); }
+        }
+    }
+    row
+}
+
+/// Hit rectangles must match the visible, clipped portion of each control.
+fn clipped_hit(r: RECT, bounds: RECT) -> Option<RECT> {
+    let r = RECT {
+        left: r.left.max(bounds.left), top: r.top.max(bounds.top),
+        right: r.right.min(bounds.right), bottom: r.bottom.min(bounds.bottom),
+    };
+    (r.left < r.right && r.top < r.bottom).then_some(r)
+}
+
 unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+    HITS.with_borrow(|v| hit_at(v, x, y))
 }
 
 unsafe fn paint(h: HWND) {
@@ -653,8 +680,18 @@ unsafe fn paint(h: HWND) {
             }
             Kind::Choice(opts, cur) => {
                 SelectObject(dc, f_small);
-                let ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
-                let mut x = rx - ws.iter().sum::<i32>() - sc(4) * (ws.len() as i32 - 1).max(0);
+                let mut ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
+                let gap = sc(4);
+                let count = ws.len() as i32;
+                let gaps = gap * (count - 1).max(0);
+                // Keep all choices inside the row at small window widths or with long translations.
+                let available = (rx - lx - gaps - sc(8)).max(0);
+                let total = ws.iter().sum::<i32>();
+                if count > 0 && total > available {
+                    let width = (available / count).max(1);
+                    ws.fill(width);
+                }
+                let mut x = rx - ws.iter().sum::<i32>() - gaps;
                 let pill = sc(28);
                 for (k, o) in opts.iter().enumerate() {
                     let pr = RECT { left: x, top: cy - pill / 2, right: x + ws[k], bottom: cy - pill / 2 + pill };
@@ -665,7 +702,7 @@ unsafe fn paint(h: HWND) {
                     hits.push((pr, Hit::Chip(i, k)));
                     x += ws[k] + sc(4);
                 }
-                rx -= ws.iter().sum::<i32>() + sc(4) * opts.len() as i32 + sc(12);
+                rx = (rx - ws.iter().sum::<i32>() - gaps - sc(12)).max(lx);
             }
             Kind::Action => {
                 SelectObject(dc, f_glyph);
@@ -679,18 +716,23 @@ unsafe fn paint(h: HWND) {
         let mut hint_w = 0;
         if !hint.is_empty() {
             SelectObject(dc, f_small);
-            hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
+            hint_w = text_size(dc, f_small, hint).0.min((rx - lx).max(0) / 2);
             text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);
-        text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
+        if rx - hint_w > lx {
+            text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
+        }
         hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
-    let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
-    HITS.set(hits);
+    let content = RECT { left: sc(SIDE_W) + 1, top: sc(TOP - 8), right: cw, bottom: ch };
+    let sidebar = RECT { left: 0, top: 0, right: sc(SIDE_W), bottom: ch };
+    HITS.set(hits.into_iter().filter_map(|(r, target)| {
+        clipped_hit(r, if matches!(target, Hit::Side(_)) { sidebar } else { content })
+            .map(|r| (r, target))
+    }).collect());
     BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
     for f in [f_body, f_title, f_small, f_head, f_glyph] {
@@ -708,6 +750,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
         WM_SIZE => {
+            HITS.set(Vec::new());
+            HOVER.set(None);
             InvalidateRect(h, null(), 0);
         }
         WM_GETMINMAXINFO => {
@@ -748,6 +792,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_MOUSEWHEEL => {
             let d = (wp >> 16) as i16 as i32;
             SCROLL.set((SCROLL.get() - d * ROW / 120 * 2).max(0)); // paint clamps the bottom end
+            HITS.set(Vec::new());
             HOVER.set(None);
             InvalidateRect(h, null(), 0);
         }
@@ -770,6 +815,31 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_chips_win_over_enclosing_row() {
+        let row = RECT { left: 20, top: 80, right: 320, bottom: 124 };
+        let left = RECT { left: 120, top: 88, right: 180, bottom: 116 };
+        let right = RECT { left: 184, top: 88, right: 244, bottom: 116 };
+        let hits = [(left, Hit::Chip(5, 0)), (right, Hit::Chip(5, 1)), (row, Hit::Row(5))];
+        assert_eq!(hit_at(&hits, 150, 100), Some(Hit::Chip(5, 0)));
+        assert_eq!(hit_at(&hits, 210, 100), Some(Hit::Chip(5, 1)));
+        assert_eq!(hit_at(&hits, 182, 100), Some(Hit::Row(5)));
+        assert_eq!(hit_at(&hits, 320, 100), None);
+        assert_eq!(hit_at(&hits, 150, 124), None);
+    }
+
+    #[test]
+    fn scrolled_and_overflowing_controls_only_hit_visible_pixels() {
+        let bounds = RECT { left: 220, top: 68, right: 600, bottom: 400 };
+        let chip = RECT { left: 200, top: 50, right: 260, bottom: 90 };
+        let clipped = clipped_hit(chip, bounds).unwrap();
+        let hits = [(clipped, Hit::Chip(3, 2))];
+        assert_eq!(hit_at(&hits, 240, 75), Some(Hit::Chip(3, 2)));
+        assert_eq!(hit_at(&hits, 210, 75), None);
+        assert_eq!(hit_at(&hits, 240, 60), None);
+        assert!(clipped_hit(RECT { bottom: 68, ..chip }, bounds).is_none());
+    }
 
     #[test]
     fn keys_skip_captions_and_stop_at_the_ends() {
