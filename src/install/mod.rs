@@ -11,10 +11,33 @@ mod topbar;
 mod trial;
 pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
 
+/// Locate built-in system executables via Windows, never the caller's PATH.
+fn system_command(prog: &str) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let relative = match prog.to_ascii_lowercase().as_str() {
+        "reg" | "reg.exe" => "reg.exe",
+        "sc" | "sc.exe" => "sc.exe",
+        "taskkill" | "taskkill.exe" => "taskkill.exe",
+        "schtasks" | "schtasks.exe" => "schtasks.exe",
+        "powershell" | "powershell.exe" => r"WindowsPowerShell\v1.0\powershell.exe",
+        "curl" | "curl.exe" => "curl.exe",
+        _ if Path::new(prog).is_absolute() => return Ok(PathBuf::from(prog)),
+        _ => return Err(format!("Unsupported relative executable: {prog}")),
+    };
+    let mut buffer = vec![0u16; 32768];
+    // The buffer is writable for the number of UTF-16 units supplied.
+    let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if n == 0 || n >= buffer.len() {
+        return Err("Could not resolve the Windows system directory".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])).join(relative))
+}
+
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
+    let o = Command::new(system_command(prog)?).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
