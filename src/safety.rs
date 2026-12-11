@@ -47,10 +47,10 @@ pub fn check_ancestors(path: &Path) -> io::Result<()> {
 pub fn checked_root(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Choose a directory")); }
     if path.components().any(|p| p == Component::ParentDir) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Parent traversal is not supported")); }
-    let absolute = std::path::absolute(path)?;
-    check_ancestors(&absolute)?;
-    let canonical = absolute.canonicalize()?;
-    check_ancestors(&canonical)?;
+    let absolute = std::path::absolute(path).map_err(|e| io::Error::new(e.kind(), format!("Absolute path: {e}")))?;
+    check_ancestors(&absolute).map_err(|e| io::Error::new(e.kind(), format!("Input ancestors: {e}")))?;
+    let canonical = absolute.canonicalize().map_err(|e| io::Error::new(e.kind(), format!("Canonical root: {e}")))?;
+    check_ancestors(&canonical).map_err(|e| io::Error::new(e.kind(), format!("Canonical ancestors: {e}")))?;
     Ok(canonical)
 }
 pub fn checked_directory(root: &Path, dir: &Path) -> io::Result<()> {
@@ -71,9 +71,23 @@ pub fn read_line_bounded(input: &mut impl BufRead, limit: usize) -> io::Result<S
     }
     Ok(line.to_owned())
 }
+// Some Windows text writers emit a UTF-8 BOM at the beginning of the stream.
+pub fn read_root_line(input: &mut impl BufRead) -> io::Result<String> {
+    let raw = read_line_bounded(input, 131075)?;
+    let value = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if value.len() > 131072 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Root line too long"));
+    }
+    Ok(value.to_owned())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn root_line_accepts_optional_utf8_bom() {
+        assert_eq!(read_root_line(&mut &b"\xef\xbb\xbfC:\\test\r\n"[..]).unwrap(), r"C:\test");
+        assert_eq!(read_root_line(&mut &b"C:\\test\n"[..]).unwrap(), r"C:\test");
+    }
     #[test]
     fn protocol_bounds() {
         assert_eq!(read_line_bounded(&mut &b"abc\r\n"[..], 3).unwrap(), "abc");
