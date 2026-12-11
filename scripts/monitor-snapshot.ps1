@@ -21,19 +21,19 @@ $disk = @(Read-Metric 'Win32_PerfFormattedData_PerfDisk_PhysicalDisk' @('Name','
 $network = @(Read-Metric 'Win32_PerfFormattedData_Tcpip_NetworkInterface' @('Name','BytesReceivedPersec','BytesSentPersec'))
 $gpu = @(Read-Metric 'Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine' @('Name','UtilizationPercentage'))
 $proc = @(Read-Metric 'Win32_PerfFormattedData_PerfProc_Process' @('Name','IDProcess','PercentProcessorTime','WorkingSet') "IDProcess > 0")
-$cpuPercent = if ($cpu.Count) { [Math]::Min(100, [double]$cpu[0].PercentProcessorTime) } else { $null }
+$cpuPercent = if ($cpu.Count) { [Math]::Min(100.0, [double]$cpu[0].PercentProcessorTime) } else { $null }
 $memoryTotal = $null
 $memoryUsed = $null
 $uptime = $null
 if ($os.Count) {
     $memoryTotal = [double]$os[0].TotalVisibleMemorySize * 1024
-    $memoryUsed = [Math]::Max(0, $memoryTotal - [double]$os[0].FreePhysicalMemory * 1024)
-    if ($os[0].LastBootUpTime) { $uptime = [Math]::Max(0, ((Get-Date) - $os[0].LastBootUpTime).TotalSeconds) }
+    $memoryUsed = [Math]::Max(0.0, $memoryTotal - [double]$os[0].FreePhysicalMemory * 1024)
+    if ($os[0].LastBootUpTime) { $uptime = [Math]::Max(0.0, ((Get-Date) - $os[0].LastBootUpTime).TotalSeconds) }
 }
 # Aggregate per physical GPU engine (strip per-process prefix); busiest engine is NOT total GPU utilization.
 $engines = @($gpu | Group-Object -Property { $_.Name -replace '^pid_\d+_', '' })
 $gpuBusy = if ($engines.Count) {
-    [Math]::Min(100, [double](($engines | ForEach-Object {
+    [Math]::Min(100.0, [double](($engines | ForEach-Object {
         ($_.Group | Measure-Object -Property UtilizationPercentage -Sum).Sum
     }) | Measure-Object -Maximum).Maximum)
 } else { $null }
@@ -42,7 +42,7 @@ $processes = @($proc | Where-Object { $_.Name -notin @('_Total','Idle') } | Sort
     [pscustomobject]@{
         Name = [string]$_.Name
         PID = [uint32]$_.IDProcess
-        CpuPercent = [Math]::Round([Math]::Min(100, [double]$_.PercentProcessorTime / $logical), 1)
+        CpuPercent = [Math]::Round([Math]::Min(100.0, [double]$_.PercentProcessorTime / $logical), 1)
         WorkingSetMiB = [Math]::Round([double]$_.WorkingSet / 1MB, 1)
     }
 })
