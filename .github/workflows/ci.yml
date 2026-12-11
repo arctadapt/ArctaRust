@@ -92,3 +92,8 @@ jobs:
           $palette = Get-ArctaPalette $p
           $actual = ConvertTo-ArctaThemedMarkup '#10141C #E8EEF8' $palette
           if ($actual -ne "$($palette.Surface) $($palette.Text)") { throw 'Theme transformation mismatch' }
+      - name: Build internal portable QA package (no publication)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & .\scripts\package-qa.ps1
