@@ -17,3 +17,7 @@ Native candidate CI passed at 1afba87. Disk and network throughput now use cumul
 ## Phase 11F
 
 The candidate uses a pinned serde_json parser (1.0.157) to read at most 8 KiB of typed preferences from LocalApplicationData/ArctaRust/native-preferences.json. The file is deliberately separate from the WPF preferences. Save is explicit and stages a new file before replacement. Ancestor/reparse checks are best effort, not a filesystem sandbox; concurrent edits can race, last writer wins, and synchronous storage can block. Invalid or missing values use defaults; malformed JSON is reported and defaults are loaded. Tests use an isolated fixture for replacement and invalid input. The monitor renderer is separated from application state. GPU and floating dock remain pending. The candidate lockfile, dependency review, CI and runtime validation are required before any release.
+
+## Phase 11G
+
+Shared theme tokens now apply the chosen accent and spacing to the egui UI. The optional companion viewport opens only on explicit request, offers navigation to internal pages, and supports collapse, close, width and workspace-relative top/bottom placement. Dock opacity adjusts panel tint, not OS transparency. It remains an ordinary decorated window, not a system taskbar replacement, and does not register startup or launch external applications. Multi-viewport behavior and accessibility require Windows interactive testing. GPU integration, resolved lockfile review and production gates remain outstanding.
