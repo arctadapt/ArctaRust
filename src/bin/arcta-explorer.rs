@@ -110,7 +110,63 @@ impl Navigator {
     }
 }
 
+
+fn json_string(value: &str) -> String {
+    let mut s = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            c if c.is_control() => s.push_str(&format!("\\u{:04x}", c as u32)),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
+}
+
+// Snapshot protocol: fixed argument, root and relative directory on UTF-8 stdin.
+fn snapshot() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut root = String::new();
+    let mut relative = String::new();
+    input.read_line(&mut root)?;
+    input.read_line(&mut relative)?;
+    let trim_line = |s: String| s.trim_end_matches(['\r', '\n']).to_owned();
+    let root = trim_line(root);
+    let relative = trim_line(relative);
+    let mut nav = Navigator::new(Path::new(&root))?;
+    for part in Path::new(&relative).components() {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid relative folder"));
+        }
+        nav.current.push(part);
+    }
+    let listing = nav.listing()?;
+    let mut rows = Vec::new();
+    for e in &listing.entries {
+        let name = e.path.file_name().unwrap_or_default();
+        let valid_name = name.to_str();
+        let kind = if valid_name.is_none() && e.kind == Kind::Directory {
+            "Unavailable".to_owned()
+        } else {
+            format!("{:?}", e.kind)
+        };
+        rows.push(format!(
+            "{{\"name\":{},\"kind\":{},\"bytes\":{}}}",
+            json_string(&name.to_string_lossy()),
+            json_string(&kind),
+            e.bytes.map_or_else(|| "null".to_owned(), |n| n.to_string())
+        ));
+    }
+    println!("{{\"limited\":{},\"skipped\":{},\"entries\":[{}]}}", listing.limited, listing.skipped, rows.join(","));
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--snapshot")) {
+        return snapshot();
+    }
     let mut args = env::args_os().skip(1);
     let root = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Usage: arcta-explorer <folder>"))?;
     if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Select exactly one root")); }
@@ -179,6 +235,10 @@ mod tests {
         fs::create_dir(p.join("sub")).unwrap();
         fs::write(p.join("file.txt"), b"abc").unwrap();
         Temp(p)
+    }
+    #[test]
+    fn json_escapes_names() {
+        assert_eq!(json_string("a\"\\\n"), "\"a\\\"\\\\\\u000a\"");
     }
     #[test]
     fn navigation_and_metadata() {
