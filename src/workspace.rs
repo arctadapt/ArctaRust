@@ -23,6 +23,7 @@ struct SearchJob {
 #[derive(Default)]
 pub struct Workspace {
     pub page: Page,
+    pub preferences: crate::preferences::Preferences,
     navigator: Option<Navigator>,
     listing: Option<Listing>,
     job: Option<SearchJob>,
