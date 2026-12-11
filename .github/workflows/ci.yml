@@ -45,3 +45,24 @@ jobs:
           if ($p.Theme -ne 'Light' -or $p.Accent -ne 'Teal' -or $p.DockPosition -ne 'Top' -or $p.DockOpacity -ne 75 -or $p.DockWidth -ne 600 -or -not $p.DockCompact) { throw 'Valid preferences rejected' }
           $bad = ConvertTo-ArctaPreferences ([pscustomobject]@{ Theme = 'unknown'; DockOpacity = 1; DockWidth = -10; DockCompact = 'true'; Command = 'ignored' })
           if ($bad.Theme -ne 'Dark' -or $bad.DockOpacity -ne 93 -or $bad.DockWidth -ne 510 -or $bad.DockCompact -or 'Command' -in $bad.PSObject.Properties.Name) { throw 'Invalid preferences accepted' }
+      - name: Smoke test Explorer search protocol
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ([Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($dir)
+          try {
+            [IO.File]::WriteAllText((Join-Path $dir 'example.txt'), 'abc')
+            $data = @($dir, 'example') | & .\target\debug\arcta-search.exe --snapshot | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $data.total -ne 1 -or $data.entries[0].name -ne 'example.txt' -or $data.entries[0].bytes -ne 3) { throw 'Search protocol mismatch' }
+          } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+      - name: Test shared theme tokens
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          . .\scripts\preferences.ps1
+          $p = New-ArctaPreferences
+          $p.Theme = 'Light'
+          $palette = Get-ArctaPalette $p
+          $actual = ConvertTo-ArctaThemedMarkup '#10141C #E8EEF8' $palette
+          if ($actual -ne "$($palette.Surface) $($palette.Text)") { throw 'Theme transformation mismatch' }
