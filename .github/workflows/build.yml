@@ -8,8 +8,12 @@ permissions:
   contents: read
 jobs:
   build:
+    name: Build and test (not security approval)
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -23,46 +27,84 @@ jobs:
       - name: Test rust-search
         run: cargo test --locked
         working-directory: plugins/rust-search
-      - name: Record build hash (not a safety certification)
+      - name: Record installer SHA-256 and QA status
+        id: hash
         shell: pwsh
         run: |
-          $hash = Get-FileHash -LiteralPath target/release/plugin-launcher.exe -Algorithm SHA256
-          $hash
-          'Build and unit tests: PASSED' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          ("Installer SHA256: " + $hash.Hash) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-      - name: Check Defender availability and scan build when active
+          $ErrorActionPreference = 'Stop'
+          $file = 'target/release/plugin-launcher.exe'
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  plugin-launcher.exe" | Set-Content -LiteralPath "$file.sha256" -Encoding ascii
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          'Build and unit tests: PASSED; antivirus verification: PENDING.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "Installer SHA-256: $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain unverified candidate for security analysis only
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WinRust-UNVERIFIED-QA-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/release/plugin-launcher.exe
+            target/release/plugin-launcher.exe.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  defender-scan:
+    name: Defender verification (required; fail if unavailable)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Read Defender status without changing runner protection
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          try {
-            $status = Get-MpComputerStatus
-            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled) {
-              # Request normal protective settings on this disposable CI VM only.
-              # Do not override group policy, tamper protection or exclusions.
-              $service = Get-Service -Name WinDefend
-              if ($service.Status -ne 'Running') {
-                Start-Service -Name WinDefend
-              }
-              Set-MpPreference -DisableRealtimeMonitoring $false
-              $status = Get-MpComputerStatus
-            }
-            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled) {
-              throw 'Defender is not active on this runner.'
-            }
-            Update-MpSignature
-            $status = Get-MpComputerStatus
-            if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled) {
-              throw 'Defender protection unavailable after update.'
-            }
-            $status | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
-          } catch {
-            'Antivirus verification: BLOCKED (runner protection unavailable or update failed). No release approved.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            throw
+          $status = Get-MpComputerStatus
+          $status | Select-Object AMRunningMode, AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
+            throw 'BLOCKED: Defender is not active in normal mode; scan did not run.'
           }
-          $file = (Resolve-Path -LiteralPath target/release/plugin-launcher.exe).Path
-          Start-MpScan -ScanType CustomScan -ScanPath $file -ErrorAction Stop
-          $matches = @(Get-MpThreatDetection | Where-Object { @($_.Resources) -match [regex]::Escape($file) })
-          if ($matches.Count -gt 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
-            throw 'Installer detection or quarantine; investigate before distribution.'
+          $prefs = Get-MpPreference
+          $exclusions = @($prefs.ExclusionPath) + @($prefs.ExclusionProcess) + @($prefs.ExclusionExtension)
+          if (@($exclusions | Where-Object { $_ }).Count -ne 0) {
+            throw 'BLOCKED: existing Defender exclusions prevent an unambiguous QA scan.'
           }
-          'Antivirus verification: no matching detection reported by this scan. Independent review still required.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Update-MpSignature
+          $status = Get-MpComputerStatus
+          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
+            throw 'BLOCKED: Defender protection unavailable after signature update.'
+          }
+      - name: Retrieve exact candidate for scan (never execute it)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: scan-input
+      - name: Verify binary hash and perform custom scan
+        shell: powershell
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = (Resolve-Path -LiteralPath scan-input/plugin-launcher.exe).Path
+          $expected = $env:EXPECTED_SHA256
+          if ($expected -notmatch '^[a-f0-9]{64}$') { throw 'Missing or invalid build hash.' }
+          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Candidate hash mismatch.' }
+          $engine = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          if (-not (Test-Path -LiteralPath $engine -PathType Leaf)) { throw 'BLOCKED: Defender scan engine unavailable.' }
+          & $engine -Scan -ScanType 3 -File $file
+          if ($LASTEXITCODE -ne 0) { throw "Defender scan failed or reported a threat (exit $LASTEXITCODE)." }
+          $detections = @(Get-MpThreatDetection | Where-Object { @($_.Resources) -match [regex]::Escape($file) })
+          if ($detections.Count -gt 0 -or -not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            throw 'Candidate detected or quarantined; no release approved.'
+          }
+          if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Candidate changed during scan.' }
+          $status = Get-MpComputerStatus
+          if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or -not $status.AMServiceEnabled -or $status.AMRunningMode -ne 'Normal') {
+            throw 'Defender status changed during scan; result cannot be verified.'
+          }
+          'Defender custom scan completed with no matching detection reported; not a safety certification.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Record failed or unavailable security verification
+        if: ${{ failure() }}
+        shell: pwsh
+        run: |
+          'Antivirus verification: FAILED OR BLOCKED. See failed step for evidence. QA artifact is not approved for installation or release.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
