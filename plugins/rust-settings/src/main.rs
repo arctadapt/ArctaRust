@@ -411,20 +411,49 @@ fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)> {
     let (cl, cr) = col(cw, a.dpi);
     let scroll = a.scroll.min(max_scroll(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1)));
     let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
-    let n = pk.items.len().min(PICK_MAX);
-    let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));
+    let row_h = p(PICK_ROW).max(1);
+    let n = pick_count(pk.items.len(), ch, row_h, p(24));
+    if n == 0 || cr - cl <= p(12) { return None; }
+    let (w, h) = (p(280).min(cr - cl - p(6)), p(12 + PICK_ROW * n as i32));
     let left = cr - w - p(6);
     let down = row_top + p(ROW_H) + h + p(12) <= ch || row_top - h < p(12);
-    let top = if down { row_top + p(ROW_H) - p(2) } else { row_top - h + p(2) };
+    let desired = if down { row_top + p(ROW_H) - p(2) } else { row_top - h + p(2) };
+    let top = desired.clamp(p(6), (ch - h - p(6)).max(p(6)));
     Some((RECT { left, top, right: left + w, bottom: top + h }, n, down))
+}
+
+fn pick_count(total: usize, height: i32, row: i32, padding: i32) -> usize {
+    total.min(PICK_MAX).min((height.saturating_sub(padding).max(0) / row.max(1)) as usize)
+}
+
+/// One effective start index, shared by paint, scrolling and hit testing.
+fn pick_top(top: usize, total: usize, visible: usize) -> usize {
+    top.min(total.saturating_sub(visible))
+}
+
+/// The same animated bounds used for painting and input.
+fn pick_animation(pk: &Pick, pr: RECT, down: bool) -> (RECT, i32, f32) {
+    let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
+    let k = k * k * (3.0 - 2.0 * k);
+    let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
+    let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
+    (r, if down { 0 } else { r.top - pr.top }, k)
 }
 
 /// The list item under (x, y), as an index into its items.
 fn pick_item(a: &App, cw: i32, ch: i32, x: i32, y: i32) -> Option<usize> {
-    let (r, n, _) = pick_geom(a, cw, ch)?;
-    let row = a.dpi * PICK_ROW / 96;
-    let pad = a.dpi * 6 / 96;
-    (x >= r.left && x < r.right && y >= r.top + pad && y < r.top + pad + row * n as i32).then(|| a.pick.as_ref().unwrap().top + ((y - r.top - pad) / row) as usize)
+    let (pr, n, down) = pick_geom(a, cw, ch)?;
+    let pk = a.pick.as_ref()?;
+    let (r, off, _) = pick_animation(pk, pr, down);
+    let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
+    if x < r.left + p(6) || x >= r.right - p(6) || y < r.top + p(2) || y >= r.bottom - p(2) {
+        return None;
+    }
+    let start = pick_top(pk.top, pk.items.len(), n);
+    (0..n).find(|&j| {
+        y >= pr.top + off + p(6 + PICK_ROW * j as i32)
+            && y < pr.top + off + p(6 + PICK_ROW * (j as i32 + 1))
+    }).map(|j| start + j)
 }
 
 fn night_labels() -> Vec<String> {
@@ -1256,10 +1285,8 @@ unsafe fn paint(hwnd: HWND) {
             }
             // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
             if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
-                let k = (pk.t0.elapsed().as_secs_f32() / 0.18).min(1.0);
-                let k = k * k * (3.0 - 2.0 * k);
-                let hh = ((pr.bottom - pr.top) as f32 * (0.35 + 0.65 * k)) as i32;
-                let r = if down { RECT { bottom: pr.top + hh, ..pr } } else { RECT { top: pr.bottom - hh, ..pr } };
+                let (r, off, k) = pick_animation(pk, pr, down);
+                let start = pick_top(pk.top, pk.items.len(), n);
                 let rad = rd(12) * 2;
                 let light = winrust_common::style::style().light();
                 shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
@@ -1267,9 +1294,8 @@ unsafe fn paint(hwnd: HWND) {
                 shape(mem, inset(r, 1), t.card, rad);
                 let saved = SaveDC(mem);
                 IntersectClipRect(mem, r.left, r.top + p(2), r.right, r.bottom - p(2));
-                let off = if down { 0 } else { r.top - pr.top }; // unfolding upward: the items ride with the top edge
                 for j in 0..n {
-                    let idx = pk.top + j;
+                    let idx = start + j;
                     let ir = RECT { left: pr.left + p(6), top: pr.top + off + p(6 + PICK_ROW * j as i32), right: pr.right - p(6), bottom: pr.top + off + p(6 + PICK_ROW * (j as i32 + 1)) };
                     let ink = |c: u32| mix(t.card, c, k);
                     if pk.hover == Some(idx) {
@@ -1285,7 +1311,7 @@ unsafe fn paint(hwnd: HWND) {
                 let total = pk.items.len();
                 if total > n {
                     let (th, tt) = (r.bottom - r.top - p(16), r.top + p(8));
-                    let (a0, a1) = (tt + th * pk.top as i32 / total as i32, tt + th * (pk.top + n) as i32 / total as i32);
+                    let (a0, a1) = (tt + th * start as i32 / total as i32, tt + th * (start + n) as i32 / total as i32);
                     shape(mem, RECT { left: r.right - p(6), top: a0, right: r.right - p(3), bottom: a1 }, mix(t.card, t.dim, 0.6 * k), rd(3) * 2);
                 }
                 RestoreDC(mem, saved);
@@ -1894,10 +1920,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEWHEEL if APP.with_borrow(|a| a.pick.is_some()) => {
                 // the wheel scrolls an open list instead of the page
                 let up = (wp >> 16) as i16 > 0;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
                 APP.with_borrow_mut(|a| {
+                    let visible = pick_geom(a, rc.right, rc.bottom).map_or(0, |(_, n, _)| n);
                     if let Some(pk) = a.pick.as_mut() {
-                        let max = pk.items.len().saturating_sub(PICK_MAX);
-                        pk.top = if up { pk.top.saturating_sub(1) } else { (pk.top + 1).min(max) };
+                        let max = pk.items.len().saturating_sub(visible);
+                        let top = pk.top.min(max);
+                        pk.top = if up { top.saturating_sub(1) } else { (top + 1).min(max) };
                     }
                 });
                 InvalidateRect(hwnd, null(), 0);
@@ -1991,12 +2021,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                APP.with_borrow_mut(|a| {
+                    a.drag = None;
+                    a.arr = None;
+                });
+                if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_LBUTTONUP => {
-                ReleaseCapture();
                 let dropped = APP.with_borrow_mut(|a| {
                     a.drag = None;
                     a.arr.take().map(|d| (d, a.layout.clone()))
                 });
+                if GetCapture() == hwnd { ReleaseCapture(); }
                 if let Some((d, mons)) = dropped {
                     let m = mons[d.idx];
                     if d.moved {
@@ -2101,14 +2142,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     VK_ESCAPE | VK_UP | VK_DOWN | VK_RETURN if APP.with_borrow(|a| a.pick.is_some()) => {
                         // keys in an open list: arrows move, Enter chooses, Esc closes
                         let key = wp as u16;
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
                         let go = APP.with_borrow_mut(|a| {
+                            let visible = pick_geom(a, rc.right, rc.bottom).map_or(1, |(_, n, _)| n).max(1);
                             let pk = a.pick.as_mut()?;
                             let n = pk.items.len();
                             match key {
                                 VK_UP | VK_DOWN => {
+                                    if n == 0 { return None; }
                                     let h = pk.hover.map_or(0, |h| if key == VK_UP { h.saturating_sub(1) } else { (h + 1).min(n - 1) });
                                     pk.hover = Some(h);
-                                    pk.top = pk.top.min(h).max((h + 1).saturating_sub(PICK_MAX));
+                                    pk.top = pick_top(pk.top, n, visible).min(h).max((h + 1).saturating_sub(visible));
                                     None
                                 }
                                 VK_RETURN => a.pick.take().and_then(|pk| pk.hover.map(|h| (pk.op, h))),
@@ -2198,6 +2243,16 @@ mod tests {
         assert!(!is_on(Some(1), 0, 1));
         assert!(!is_on(None, 0, 1)); // no value: light theme
         assert!(!is_on(None, 1, 0)); // accent on title bars is off by default
+    }
+
+    #[test]
+    fn dropdown_capacity_and_scroll_stay_inside_short_windows() {
+        assert_eq!(pick_count(20, 300, 36, 24), 7);
+        assert_eq!(pick_count(20, 900, 36, 24), PICK_MAX);
+        assert_eq!(pick_count(3, 900, 36, 24), 3);
+        assert_eq!(pick_count(20, 20, 36, 24), 0);
+        assert_eq!(pick_top(19, 20, 7), 13);
+        assert_eq!(pick_top(19, 20, 8), 12);
     }
 
     #[test]
