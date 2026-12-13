@@ -188,15 +188,18 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
             for (k, &s) in ALL.iter().enumerate() {
                 v.push(radio(style_name(s), s == style(), move || {
+                    st::reset_custom(); // or the last preset's colours stay on top
                     st::set_style(s);
                     relook(false);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
             }
-            v.push(Row::new("Glass Dock (preview)", Kind::Action, |_| {
+            v.push(Row::new("Blue Dock", Kind::Action, |_| {
                 // Apply only when the user explicitly selects the preset.
                 glass_dock_theme().apply();
                 st::set_side(Side::Bottom);
                 st::set_bar_size(2);
+                st::set_icon_size(100);
+                reload_icons();
                 relook(true);
             }).swatch(rgb(117, 190, 255)).hint("Bottom / Large / 94%"));
             for dark in [false, true] {
@@ -205,6 +208,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     macos_theme(dark).apply();
                     st::set_side(Side::Bottom);
                     st::set_bar_size(2);
+                    st::set_icon_size(100);
+                    reload_icons();
                     relook(true);
                 }).swatch(th.colors[0]).hint("Dock / magnify"));
             }
