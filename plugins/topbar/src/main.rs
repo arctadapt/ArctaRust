@@ -2666,11 +2666,16 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     if dc.is_null() {
         dc = CreateCompatibleDC(wdc);
     }
+    // Select the new bitmap first: deleting a bitmap still selected into a DC fails.
+    let replacement = CreateCompatibleBitmap(wdc, cr.right, h);
+    if replacement.is_null() {
+        return dc;
+    }
+    SelectObject(dc, replacement);
     if !bmp.is_null() {
         DeleteObject(bmp);
     }
-    bmp = CreateCompatibleBitmap(wdc, cr.right, h);
-    SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
+    bmp = replacement;
     BG.set((dc, bmp, key));
     // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
     let lit = mix(pal().bg, pal().text, 0.045);
@@ -2784,9 +2789,13 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let base_size = icon_px().min(l.bw - sc(6));
+            let (lift, zoom) = if dock() { (sc(3), 0.10 * th) } else { (sc(1), 0.0) };
+            let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let isz = isz.min((bot - top - sc(12)).max(1)).min((l.bw - sc(6)).max(1)).max(1);
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                let iy = (mid - isz / 2 - sc(2) - (lift as f32 * th) as i32).max(top);
+                DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
