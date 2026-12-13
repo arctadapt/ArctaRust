@@ -166,6 +166,20 @@ fn glass_dock_theme() -> i18n::style::Theme {
     }
 }
 
+/// macOS-inspired presets using the existing dock and palette engine.
+fn macos_theme(dark: bool) -> i18n::style::Theme {
+    let colors = if dark {
+        [rgb(30, 30, 32), rgb(62, 62, 66), rgb(48, 48, 52), rgb(62, 62, 68), rgb(10, 132, 255), rgb(245, 245, 247), rgb(152, 152, 157)]
+    } else {
+        [rgb(236, 236, 240), rgb(209, 209, 214), rgb(224, 224, 229), rgb(210, 210, 216), rgb(0, 122, 255), rgb(29, 29, 31), rgb(99, 99, 102)]
+    };
+    i18n::style::Theme { name: if dark { "macOS Dark" } else { "macOS Light" }.into(), style: i18n::style::Style::Dock, colors, opacity: 92 }
+}
+
+fn dark_caption(bg: u32) -> bool {
+    (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384
+}
+
 /// The rows of section `s`, with what each one does.
 unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
@@ -185,6 +199,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 st::set_bar_size(2);
                 relook(true);
             }).swatch(rgb(117, 190, 255)).hint("Bottom / Large / 94%"));
+            for dark in [false, true] {
+                let th = macos_theme(dark);
+                v.push(Row::new(th.name.clone(), Kind::Action, move |_| {
+                    macos_theme(dark).apply();
+                    st::set_side(Side::Bottom);
+                    st::set_bar_size(2);
+                    relook(true);
+                }).swatch(th.colors[0]).hint("Dock / magnify"));
+            }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
             let names = [
                 t!("Фон", "Background", ja: "背景", pt: "Fundo", zh: "背景"),
@@ -212,6 +235,16 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 st::set_bar_opacity(v);
                 relook(false);
             }));
+            // Append status text so dynamic warnings do not shift any existing click targets.
+            if st::style_unsaved() {
+                v.push(head("Theme not saved: could not write ProgramData/WinRust/style.txt"));
+            }
+            if st::style_preview_override() {
+                v.push(head("WINRUST_STYLE overrides the theme in this process"));
+            }
+            if st::custom_colors().is_some() {
+                v.push(head("Custom colors active: reset theme colors to see stock palette"));
+            }
             v
         }
         1 => {
@@ -453,7 +486,7 @@ pub(crate) unsafe fn bar_settings() {
 unsafe fn frame(h: HWND) {
     let p = pal();
     let set = |attr: u32, v: u32| windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, &v as *const u32 as _, 4);
-    set(20, !style().light() as u32); // dark caption buttons, except on the light styles
+    set(20, dark_caption(p.bg) as u32); // follow the actual background, including custom colours
     set(35, mix(p.bg, p.text, 0.03)); // caption: one surface with the section list
     set(36, p.text);
     set(34, mix(p.bg, p.text, 0.1));
@@ -833,6 +866,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_presets_use_dock_and_matching_caption_contrast() {
+        let light = macos_theme(false);
+        let dark = macos_theme(true);
+        assert_eq!(light.style, i18n::style::Style::Dock);
+        assert_eq!(dark.style, i18n::style::Style::Dock);
+        assert_eq!((light.opacity, dark.opacity), (92, 92));
+        assert!(!dark_caption(light.colors[0]));
+        assert!(dark_caption(dark.colors[0]));
+    }
 
     #[test]
     fn glass_dock_is_an_opt_in_existing_style_preset() {
