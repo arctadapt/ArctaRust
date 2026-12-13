@@ -2790,9 +2790,16 @@ unsafe fn paint(hwnd: HWND) {
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
             let base_size = icon_px().min(l.bw - sc(6));
-            let (lift, zoom) = if dock() { (sc(3), 0.10 * th) } else { (sc(1), 0.0) };
+            // Smooth magnification is restricted to Dock, with the original button bounds unchanged.
+            let (lift, zoom, room) = if dock() {
+                let neighbour = hot >= 0 && (hot - i as i32).abs() == 1;
+                let tn = hv(4000 + i as i32, neighbour);
+                (sc(4), 0.28 * th + 0.12 * tn, sc(6))
+            } else {
+                (sc(1), 0.0, sc(12))
+            };
             let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
-            let isz = isz.min((bot - top - sc(12)).max(1)).min((l.bw - sc(6)).max(1)).max(1);
+            let isz = isz.min((bot - top - room).max(1)).min((l.bw - sc(6)).max(1)).max(1);
             if !ic.is_null() {
                 let iy = (mid - isz / 2 - sc(2) - (lift as f32 * th) as i32).max(top);
                 DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
