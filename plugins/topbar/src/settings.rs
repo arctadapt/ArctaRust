@@ -155,6 +155,17 @@ fn pct(v: impl std::fmt::Display) -> String {
     format!("{v} %")
 }
 
+/// Optional glass-inspired preset; no compositor blur or system theme change.
+fn glass_dock_theme() -> i18n::style::Theme {
+    i18n::style::Theme {
+        name: "Glass Dock".into(),
+        style: i18n::style::Style::Dock,
+        colors: [rgb(28, 37, 52), rgb(88, 109, 139), rgb(48, 62, 83),
+            rgb(62, 81, 110), rgb(117, 190, 255), rgb(246, 249, 255), rgb(180, 196, 219)],
+        opacity: 94,
+    }
+}
+
 /// The rows of section `s`, with what each one does.
 unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
@@ -167,6 +178,13 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     relook(false);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
             }
+            v.push(Row::new("Glass Dock (preview)", Kind::Action, |_| {
+                // Apply only when the user explicitly selects the preset.
+                glass_dock_theme().apply();
+                st::set_side(Side::Bottom);
+                st::set_bar_size(2);
+                relook(true);
+            }).swatch(rgb(117, 190, 255)).hint("Bottom / Large / 94%"));
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
             let names = [
                 t!("Фон", "Background", ja: "背景", pt: "Fundo", zh: "背景"),
@@ -815,6 +833,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_dock_is_an_opt_in_existing_style_preset() {
+        let t = glass_dock_theme();
+        assert_eq!(t.style, i18n::style::Style::Dock);
+        assert_eq!(t.opacity, 94);
+        assert!(t.colors.iter().all(|&c| c <= 0xFFFFFF));
+    }
 
     #[test]
     fn choice_chips_win_over_enclosing_row() {
