@@ -49,126 +49,12 @@ jobs:
             if ($LASTEXITCODE) { throw "Ed25519 migration failed: $manifest" }
             cargo update --manifest-path $manifest -p curve25519-dalek --precise 5.1.0
             if ($LASTEXITCODE) { throw "Curve25519 migration failed: $manifest" }
-            # Crypto migration can remove optional packages. Only request updates
-            # for packages that still exist in the freshly resolved lockfile.
+            # Resolve only packages retained by the crypto migration.
             $lock = Join-Path (Split-Path (Join-Path $PWD $manifest)) 'Cargo.lock'
-            $locked = [IO.File]::ReadAllText($lock)
+            $locked = [IO.File]::ReadAllLines($lock)
             $updateArgs = @()
             foreach ($package in @('serde', 'serde_core', 'serde_derive', 'pin-project-lite')) {
-              if ($locked -match ('(?m)^name = "' + [regex]::Escape($package) + '"\r?
-          }
-          git diff --check
-          if ($LASTEXITCODE) { throw 'Invalid candidate diff' }
-          git diff --binary --output=dependency-migration.patch -- Cargo.toml Cargo.lock plugins/rust-search/Cargo.toml plugins/rust-search/Cargo.lock tools/winrust-sign/Cargo.toml
-          if ($LASTEXITCODE -or (Get-Item dependency-migration.patch).Length -eq 0) { throw 'Missing migration patch' }
-      - name: Retain dependency-only candidate patch for review
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ArctaRust-dependency-migration-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dependency-migration.patch
-          if-no-files-found: error
-          retention-days: 7
-      - name: Compile candidate from resolved lockfiles
-        shell: pwsh
-        run: |
-          & .\scripts\build-all.ps1
-      - name: Test candidate workspace
-        run: cargo test --locked --workspace
-      - name: Test candidate Rust Search
-        run: cargo test --locked
-        working-directory: plugins/rust-search
-      - name: Install pinned RustSec audit tool
-        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
-        run: cargo install cargo-audit --version 0.23.0 --locked
-      - name: Audit candidate workspace
-        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
-        run: cargo audit --file Cargo.lock
-      - name: Audit candidate Rust Search
-        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
-        run: cargo audit --file plugins/rust-search/Cargo.lock
-  build:
-    name: Build and test (security UNVERIFIED)
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Verify legacy publishing entry points fail closed
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $guards = @{
-            'scripts/release.ps1' = 'ArctaRust release is disabled until a fork-specific release pipeline is reviewed and approved.'
-            'scripts/publish.ps1' = 'ArctaRust legacy publisher is disabled; review and commit changes explicitly.'
-          }
-          foreach ($path in $guards.Keys) {
-            $tokens = $null
-            $errors = $null
-            $ast = [System.Management.Automation.Language.Parser]::ParseFile(
-              (Join-Path $PWD $path), [ref]$tokens, [ref]$errors)
-            if ($errors.Count -gt 0) { throw "PowerShell parse error in $path" }
-            $statements = @($ast.EndBlock.Statements)
-            if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock -or $ast.CleanBlock -or
-                $ast.UsingStatements.Count -gt 0 -or $ast.ScriptRequirements -or
-                $ast.ParamBlock.Attributes.Count -gt 0 -or $ast.EndBlock.Traps.Count -gt 0 -or
-                $statements.Count -ne 1 -or
-                $statements[0] -isnot [System.Management.Automation.Language.ThrowStatementAst] -or
-                $statements[0].Extent.Text -cne ("throw '" + $guards[$path] + "'")) {
-              throw "Legacy publishing entry point is not a fail-closed stub: $path"
-            }
-            foreach ($parameter in $ast.ParamBlock.Parameters) {
-              if ($parameter.DefaultValue -or @($parameter.Attributes | Where-Object {
-                $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] -or
-                $_.TypeName.FullName -notin @('string', 'switch')
-              }).Count -gt 0) {
-                throw "Unexpected parameter behavior in $path"
-              }
-            }
-            Write-Output "Fail-closed entry point verified: $path"
-          }
-      - name: Build original plugins and patched installer from locked source
-        shell: pwsh
-        run: |
-          & .\scripts\build-all.ps1
-      - name: Test workspace
-        run: cargo test --locked --workspace
-      - name: Test rust-search
-        run: cargo test --locked
-        working-directory: plugins/rust-search
-      - name: Record installer SHA-256 and QA status
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $file = 'target/release/plugin-launcher.exe'
-          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  plugin-launcher.exe" | Set-Content -LiteralPath "$file.sha256" -Encoding ascii
-          Write-Output "Executable SHA-256 (plugin-launcher.exe): $hash"
-          'Build and unit tests: PASSED. Security status: UNVERIFIED. No antivirus scan is performed by this workflow. Manual security review is required before installation or release.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "Executable SHA-256 (plugin-launcher.exe): $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-      - name: Retain unverified candidate for security analysis only
-        id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: WinRust-SECURITY-UNVERIFIED-QA-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            target/release/plugin-launcher.exe
-            target/release/plugin-launcher.exe.sha256
-          if-no-files-found: error
-          retention-days: 3
-      - name: Record separate artifact archive digest
-        shell: pwsh
-        env:
-          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:ARTIFACT_DIGEST -notmatch '^[a-fA-F0-9]{64}$') {
-            throw 'Missing or invalid artifact archive digest.'
-          }
-          $line = "Artifact archive SHA-256 (ZIP, not executable): $env:ARTIFACT_DIGEST"
-          Write-Output $line
-          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-)) {
+              if ($locked -contains ('name = "' + $package + '"')) {
                 $updateArgs += @('-p', $package)
               }
             }
@@ -198,13 +84,13 @@ jobs:
         run: cargo test --locked
         working-directory: plugins/rust-search
       - name: Install pinned RustSec audit tool
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
         run: cargo install cargo-audit --version 0.23.0 --locked
       - name: Audit candidate workspace
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
         run: cargo audit --file Cargo.lock
       - name: Audit candidate Rust Search
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.resolve.outcome == 'success' }}
         run: cargo audit --file plugins/rust-search/Cargo.lock
   build:
     name: Build and test (security UNVERIFIED)
