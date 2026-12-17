@@ -4311,6 +4311,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     0
 }
 
+// The preview build has a distinct entry point and never dispatches the
+// shell's normal startup, restore, capture or flyout command line paths.
+#[cfg(feature = "alpha-preview-only")]
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let glass = match args.as_slice() {
+        [] => true,
+        [arg] if arg == std::ffi::OsStr::new("--plain") => false,
+        _ => std::process::exit(2),
+    };
+    unsafe { SetProcessDPIAware(); }
+    gpu_surface::presenter_preview(glass);
+}
+
+#[cfg(not(feature = "alpha-preview-only"))]
 fn main() {
     unsafe {
         // Diagnostic only: return before shell hooks, work-area or taskbar changes.

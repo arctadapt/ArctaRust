@@ -67,6 +67,8 @@ jobs:
         shell: pwsh
         run: |
           & .\scripts\build-all.ps1
+      - name: Compile isolated alpha preview entry point
+        run: cargo check --locked -p topbar --features alpha-preview-only
       - name: Test workspace
         run: cargo test --locked --workspace
       - name: Test rust-search

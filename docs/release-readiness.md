@@ -25,6 +25,10 @@ The immediate milestone is a limited, isolated Windows evaluation, not a public 
 
 Do not describe the inherited installer trial as a non-invasive preview: it uses the elevated launcher, extracts a payload under Program Files, runs topbar and attempts to restore the taskbar afterward. Its crash and restoration behavior is not verified. Existing developer-mode scripts also require source review before use. No installer or preview artifact is approved by this section.
 
+### Preview-only build scope
+
+The topbar alpha-preview-only feature selects a separate entry point into the existing resizable presenter harness. It accepts no arguments (synthetic glass scene) or the plain-rendering option; other arguments fail closed. It does not dispatch normal shell startup, screenshot, restore or flyout modes. The harness draws synthetic tiles, supports hover and GPU-to-GDI fallback, and closes with its own window. This is a narrow rendering diagnostic, not the full interactive Dock, actual desktop refraction, live app launching or system settings. The normal topbar build remains unchanged. CI compile-checks the feature; binary review and isolated runtime verification remain necessary before any preview artifact is approved. Do not overwrite the normal installer payload with a feature-enabled topbar build.
+
 ### Evaluation scope after entry gates
 
 - Evaluate the Dock, menus, settings, visual profiles, hover interactions, animations and DPI behavior first. Keep Rust Search installation blocked, upstream updates disabled and Explorer replacement outside the initial evaluation scope.
