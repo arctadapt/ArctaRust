@@ -15,6 +15,39 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Verify legacy publishing entry points fail closed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $guards = @{
+            'scripts/release.ps1' = 'ArctaRust release is disabled until a fork-specific release pipeline is reviewed and approved.'
+            'scripts/publish.ps1' = 'ArctaRust legacy publisher is disabled; review and commit changes explicitly.'
+          }
+          foreach ($path in $guards.Keys) {
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $path), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { throw "PowerShell parse error in $path" }
+            $statements = @($ast.EndBlock.Statements)
+            if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock -or $ast.CleanBlock -or
+                $ast.UsingStatements.Count -gt 0 -or $ast.ScriptRequirements -or
+                $ast.ParamBlock.Attributes.Count -gt 0 -or $ast.EndBlock.Traps.Count -gt 0 -or
+                $statements.Count -ne 1 -or
+                $statements[0] -isnot [System.Management.Automation.Language.ThrowStatementAst] -or
+                $statements[0].Extent.Text -cne ("throw '" + $guards[$path] + "'")) {
+              throw "Legacy publishing entry point is not a fail-closed stub: $path"
+            }
+            foreach ($parameter in $ast.ParamBlock.Parameters) {
+              if ($parameter.DefaultValue -or @($parameter.Attributes | Where-Object {
+                $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] -or
+                $_.TypeName.FullName -notin @('string', 'switch')
+              }).Count -gt 0) {
+                throw "Unexpected parameter behavior in $path"
+              }
+            }
+            Write-Output "Fail-closed entry point verified: $path"
+          }
       - name: Build original plugins and patched installer from locked source
         shell: pwsh
         run: |
