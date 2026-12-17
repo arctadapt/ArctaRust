@@ -73,7 +73,8 @@ impl Journal {
         if !errs.is_empty() {
             return Err(errs.join("; "));
         }
-        let _ = fs::remove_file(&self.0);
+        // A journal that cannot be removed must not be reported as fully cleaned up.
+        fs::remove_file(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
         let _ = fs::remove_dir(self.0.parent().unwrap()); // only when empty
         Ok(())
     }
