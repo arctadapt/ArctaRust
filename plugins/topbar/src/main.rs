@@ -37,6 +37,7 @@ mod wmi;
 mod visual;
 mod genie;
 mod compositor;
+mod gpu_surface;
 mod menubar;
 use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};

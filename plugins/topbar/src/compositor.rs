@@ -57,13 +57,7 @@ impl Composition {
     }
 
     fn animation(&self, values: &[f32], duration: f64) -> Option<IDCompositionAnimation> {
-        let pieces = segments(values,duration)?;
-        let a = unsafe { self.device.CreateAnimation().ok()? };
-        for s in pieces {
-            unsafe { a.AddCubic(s.time,s.value,s.slope,0.0,0.0).ok()?; }
-        }
-        unsafe { a.End(duration,*values.last()?).ok()?; }
-        Some(a)
+        animation_on(&self.device, values, duration)
     }
 
     /// Create all curves transactionally: callers retain the native GDI path
@@ -74,6 +68,17 @@ impl Composition {
             self.animation(&t.width,DURATION)?, self.animation(&t.height,DURATION)?,
         ])).collect()
     }
+}
+
+/// Construct animation on the same device as the receiving visual.
+pub(super) fn animation_on(device: &IDCompositionDevice2, values: &[f32], duration: f64) -> Option<IDCompositionAnimation> {
+        let pieces = segments(values,duration)?;
+        let a = unsafe { device.CreateAnimation().ok()? };
+        for s in pieces {
+            unsafe { a.AddCubic(s.time,s.value,s.slope,0.0,0.0).ok()?; }
+        }
+        unsafe { a.End(duration,*values.last()?).ok()?; }
+        Some(a)
 }
 
 #[cfg(test)]
