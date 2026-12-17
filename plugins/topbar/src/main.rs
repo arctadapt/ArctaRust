@@ -4094,9 +4094,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() {
     unsafe {
         // Diagnostic only: return before shell hooks, work-area or taskbar changes.
-        if std::env::args().any(|a| a == "--gpu-preview") {
+        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview") {
             SetProcessDPIAware();
-            gpu_surface::preview();
+            let genie=if std::env::args().any(|a|a=="--genie-restore-preview") {Some(true)} else if std::env::args().any(|a|a=="--genie-preview") {Some(false)} else {None};
+            gpu_surface::preview(genie);
             return;
         }
         if std::env::args().any(|a| a == "--restore") {

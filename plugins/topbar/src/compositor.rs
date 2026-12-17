@@ -28,9 +28,9 @@ fn segments(values: &[f32], duration: f64) -> Option<Vec<Segment>> {
     curves.iter().all(|s| s.slope.is_finite()).then_some(curves)
 }
 
-struct BandTrack { x: Vec<f32>, y: Vec<f32>, width: Vec<f32>, height: Vec<f32> }
+pub(super) struct BandTrack { pub x: Vec<f32>, pub y: Vec<f32>, pub width: Vec<f32>, pub height: Vec<f32> }
 
-fn tracks(window: Bounds, slot: Bounds, reverse: bool) -> Option<Vec<BandTrack>> {
+pub(super) fn tracks(window: Bounds, slot: Bounds, reverse: bool) -> Option<Vec<BandTrack>> {
     (0..BANDS).map(|i| {
         let mut t = BandTrack { x: Vec::with_capacity(FRAMES+1), y: Vec::with_capacity(FRAMES+1),
             width: Vec::with_capacity(FRAMES+1), height: Vec::with_capacity(FRAMES+1) };

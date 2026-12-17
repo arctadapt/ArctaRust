@@ -13,7 +13,8 @@ use windows::Win32::{
         Dxgi::{IDXGIAdapter, IDXGIDevice, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED}},
     },
 };
-use super::compositor::animation_on;
+use super::compositor::{animation_on, tracks};
+use super::genie::Bounds;
 
 struct Gpu {
     // Keep the rendering devices alive for the lifetime of their compositor.
@@ -113,9 +114,72 @@ impl Gpu {
             let target = self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample { gpu:self, target, _root:root, _visual:visual, _surface:surface, _animation:animation })
+            Ok(Sample { gpu:self, target, _root:root })
         }
     }
+
+    // A small set of reusable opaque textures. Each Genie band receives its
+    // own animated transform; the compositor retains the referenced objects.
+    fn band_surface(&self, bg: u32) -> Result<IDCompositionSurface> {
+        unsafe {
+            let surface=self.desktop.CreateSurface(360,16,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            let mut offset=POINT::default();
+            let dc:ID2D1DeviceContext=surface.BeginDraw(None,&mut offset)?;
+            dc.Clear(Some(&color(bg,1.0)));
+            surface.EndDraw()?;
+            Ok(surface)
+        }
+    }
+
+    // Dedicated diagnostic HWND only. Use synthetic content, not captures of
+    // applications. The existing minimize/restore path is not intercepted.
+    fn attach_genie(self, hwnd: HWND, reverse: bool) -> Result<Sample> {
+        let window=Bounds {left:60.0,top:18.0,right:420.0,bottom:234.0};
+        let slot=Bounds {left:220.0,top:296.0,right:264.0,bottom:340.0};
+        let data=tracks(window,slot,reverse).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let dock=self.card(432,72,0x302820,true)?;
+        let header=self.band_surface(0x947454)?;
+        let content=self.band_surface(0xe8e1da)?;
+        let footer=self.band_surface(0xd0c4b8)?;
+        unsafe {
+            let root=self.desktop.CreateVisual()?;
+            let dock_visual=self.desktop.CreateVisual()?;
+            dock_visual.SetContent(&dock)?;
+            dock_visual.SetOffsetX2(24.0)?;
+            dock_visual.SetOffsetY2(280.0)?;
+            root.AddVisual(&dock_visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
+            let animated=|v:&[f32], divisor:f32| {
+                let values=preview_curve(v,divisor);
+                animation_on(&self.desktop,&values,1.26).ok_or_else(||Error::from_hresult(E_FAIL))
+            };
+            for (i,b) in data.iter().enumerate() {
+                let visual=self.desktop.CreateVisual()?;
+                let scale=self.desktop.CreateScaleTransform()?;
+                visual.SetContent(if i<3 {&header} else if i>=data.len()-2 {&footer} else {&content})?;
+                scale.SetScaleX(&animated(&b.width,360.0)?)?;
+                scale.SetScaleY(&animated(&b.height,16.0)?)?;
+                visual.SetTransform(&scale)?;
+                visual.SetOffsetX(&animated(&b.x,1.0)?)?;
+                visual.SetOffsetY(&animated(&b.y,1.0)?)?;
+                root.AddVisual(&visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
+            }
+            let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
+            target.SetRoot(&root)?;
+            self.desktop.Commit()?;
+            Ok(Sample {gpu:self,target,_root:root})
+        }
+    }
+}
+
+// 32 intervals of hold, 32 of motion, 32 of hold. The visible movement
+// therefore remains 420 ms even though the full timeline is 1.26 s.
+fn preview_curve(values:&[f32], divisor:f32)->Vec<f32> {
+    if values.len()!=33 || !divisor.is_finite() || divisor<=0.0 {return Vec::new();}
+    let mut out=Vec::with_capacity(97);
+    out.extend(std::iter::repeat_n(values[0]/divisor,32));
+    out.extend(values.iter().map(|v|v/divisor));
+    out.extend(std::iter::repeat_n(values[32]/divisor,32));
+    out
 }
 
 fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
@@ -128,7 +192,7 @@ fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
 
 /// Preview is explicitly requested, before any shell initialization.
 /// It owns only a temporary window and never hides Explorer or reserves work area.
-pub(super) fn preview() {
+pub(super) fn preview(genie: Option<bool>) {
     use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     use std::ptr::{null,null_mut};
     unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
@@ -144,21 +208,22 @@ pub(super) fn preview() {
     let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let class=wide("ArctaRustGpuPreview");
-        let title=wide("ArctaRust GPU Dock preview");
+        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else {"ArctaRust GPU Dock preview"});
         let hi=GetModuleHandleW(null());
         let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
             hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
         if RegisterClassW(&wc)==0 { return; }
         let ex=WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
         let style=WS_CAPTION | WS_SYSMENU;
-        let mut r=RECT {left:0,top:0,right:432,bottom:88};
+        let (width,height)=if genie.is_some() {(480,368)} else {(432,88)};
+        let mut r=RECT {left:0,top:0,right:width,bottom:height};
         AdjustWindowRectEx(&mut r,style,0,ex);
         let h=CreateWindowExW(ex,class.as_ptr(),title.as_ptr(),style,
             CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,
             null_mut(),null_mut(),hi,null());
         if h.is_null() {return;}
         // No WARP retry; the active shell's GDI backend is untouched.
-        match Gpu::try_new().and_then(|gpu|gpu.attach_card(HWND(h),true)) {
+        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None=>gpu.attach_card(HWND(h),true)}) {
             Ok(sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
@@ -189,9 +254,6 @@ struct Sample {
     gpu: Gpu,
     target: IDCompositionTarget,
     _root: IDCompositionVisual2,
-    _visual: IDCompositionVisual2,
-    _surface: IDCompositionSurface,
-    _animation: windows::Win32::Graphics::DirectComposition::IDCompositionAnimation,
 }
 impl Drop for Sample {
     fn drop(&mut self) {
@@ -205,6 +267,17 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_curve_preserves_duration_and_scale() {
+        let values:Vec<f32>=(0..=32).map(|i|i as f32).collect();
+        let c=preview_curve(&values,32.0);
+        assert_eq!(c.len(),97);
+        assert_eq!(c[32],0.0);
+        assert_eq!(c[48],0.5);
+        assert_eq!(c[64],1.0);
+        assert_eq!(c[96],1.0);
+        assert!(preview_curve(&values,0.0).is_empty());
+    }
     #[test]
     fn preview_tiles_are_disjoint_and_inside_surface() {
         let tiles=preview_tiles(432,72);
