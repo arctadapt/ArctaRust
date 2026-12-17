@@ -3071,7 +3071,7 @@ unsafe fn paint(hwnd: HWND) {
             // Smooth magnification is restricted to Dock; hit targets do not move.
             let (lift, zoom, room) = if dock() {
                 let distance = if hot >= 0 { (hot - i as i32).abs() } else { i32::MAX };
-                let amount=render_profile().magnification();
+                let amount=if animate_ui(){render_profile().magnification()}else{0.0};
                 if amount==0.0 {(0,0.0,sc(6))} else {
                     let tn = dock_hover(4000 + i as i32, distance == 1);
                     let tf = dock_hover(6000 + i as i32, distance == 2);
@@ -3081,7 +3081,7 @@ unsafe fn paint(hwnd: HWND) {
                 (sc(1), 0.0, sc(12))
             };
             let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
-            let base_size = if dock() && render_profile()!=VisualProfile::Performance { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
+            let base_size = if dock() && animate_ui() { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
             let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             let isz = isz.clamp(1, capacity);
             if !ic.is_null() {

@@ -799,6 +799,11 @@ pub(super) fn register_live(hwnd:windows_sys::Win32::Foundation::HWND){LIVE_HWND
 pub(super) fn is_live_window(hwnd:windows_sys::Win32::Foundation::HWND)->bool{
     !hwnd.is_null() && LIVE_HWND.get()==hwnd
 }
+pub(super) fn live_status(hwnd:windows_sys::Win32::Foundation::HWND)->&'static str{
+    if !is_live_window(hwnd){"Renderer: native GDI"}
+    else if LIVE.with_borrow(|state|state.is_some()){"Renderer: experimental GPU active"}
+    else{"Renderer: GPU waiting for visible Dock"}
+}
 pub(super) fn release_live(){drop(LIVE.take());}
 pub(super) fn unregister_live(hwnd:windows_sys::Win32::Foundation::HWND){if is_live_window(hwnd){LIVE_HWND.set(std::ptr::null_mut());release_live();}}
 /// The existing one-second shell tick checks device health even when the

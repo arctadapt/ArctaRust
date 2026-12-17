@@ -159,6 +159,20 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
 fn pct(v: impl std::fmt::Display) -> String {
     format!("{v} %")
 }
+fn opacity_choices(current:u8)->Vec<(u8,String)>{
+    let mut values=vec![100u8,85,70,55,40];
+    if !values.contains(&current){values.push(current);}
+    values.sort_unstable_by(|a,b|b.cmp(a));
+    values.into_iter().map(|v|(v,pct(v))).collect()
+}
+fn choice_widths(natural:&mut[i32],room:i32,gap:i32,label_min:i32){
+    if natural.is_empty(){return;}
+    let gaps=gap*(natural.len() as i32-1);
+    let available=(room-gaps-label_min).max(natural.len() as i32);
+    if natural.iter().sum::<i32>()>available{
+        natural.fill((available/natural.len() as i32).max(1));
+    }
+}
 
 /// Optional glass-inspired preset; no compositor blur or system theme change.
 fn glass_dock_theme() -> i18n::style::Theme {
@@ -190,14 +204,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
     match s {
         0 => {
-            let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
-            for (k, &s) in ALL.iter().enumerate() {
-                v.push(radio(style_name(s), s == style(), move || {
-                    st::reset_custom(); // or the last preset's colours stay on top
-                    st::set_style(s);
-                    relook(false);
-                }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
-            }
+            let mut v = vec![head("Appearance presets")];
             v.push(Row::new("Blue Dock", Kind::Action, |_| {
                 // Apply only when the user explicitly selects the preset.
                 glass_dock_theme().apply();
@@ -217,6 +224,14 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     reload_icons();
                     relook(true);
                 }).swatch(th.colors[0]).hint("Dock / magnify"));
+            }
+            v.push(head("Other styles"));
+            for (k, &s) in ALL.iter().enumerate() {
+                v.push(radio(style_name(s), s == style(), move || {
+                    st::reset_custom(); // or the last preset's colours stay on top
+                    st::set_style(s);
+                    relook(false);
+                }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
             }
             v.push(head("Visual performance"));
             for (value,label,hint) in [(1,"Performance","Reduced motion / less visual work"),(0,"Balanced","Smooth motion / moderate detail"),(2,"Aesthetic","Full Dock magnification / detailed rim")] {
@@ -249,11 +264,16 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 relook(false);
             }));
             v.push(head(t!("Прозрачность", "Transparency", ja: "透明度", pt: "Transparência", zh: "透明度")));
-            let opts: Vec<_> = [100u8, 85, 70, 55, 40].into_iter().map(|v| (v, pct(v))).collect();
+            let current=st::bar_opacity();
+            let opts=opacity_choices(current);
             v.push(choice(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度"), &opts, st::bar_opacity(), |v| {
                 st::set_bar_opacity(v);
                 relook(false);
             }));
+            // Read-only status, after all interactive rows, never changes click indices.
+            v.push(head("Renderer and accessibility"));
+            v.push(head(gpu_surface::live_status(BAR.load(Relaxed) as HWND)));
+            v.push(head(if animate_ui(){"Motion: enabled"}else{"Motion: reduced"}));
             // Append status text so dynamic warnings do not shift any existing click targets.
             if st::style_unsaved() {
                 v.push(head("Theme not saved: could not write ProgramData/WinRust/style.txt"));
@@ -630,8 +650,9 @@ unsafe fn paint(h: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(h, &mut cr);
     let (cw, ch) = (cr.right, cr.bottom);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cw, ch));
-    let old = SelectObject(dc, bmp);
+    if wdc.is_null() || cw<=0 || ch<=0 {HITS.set(Vec::new());EndPaint(h,&ps);return;}
+    let buffer=FrameBuffer::new(wdc,cw,ch,false);
+    let dc=buffer.as_ref().map_or(wdc,|b|b.dc);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
     use winrust_common::visual_material as material;
@@ -762,15 +783,10 @@ unsafe fn paint(h: HWND) {
                 SelectObject(dc, f_small);
                 let mut ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
                 let gap = sc(4);
-                let count = ws.len() as i32;
-                let gaps = gap * (count - 1).max(0);
-                // Keep all choices inside the row at small window widths or with long translations.
-                let available = (rx - lx - gaps - sc(8)).max(0);
-                let total = ws.iter().sum::<i32>();
-                if count > 0 && total > available {
-                    let width = (available / count).max(1);
-                    ws.fill(width);
-                }
+                let gaps=gap*(ws.len() as i32-1).max(0);
+                // Preserve space for the label, not just the chips.
+                let room=(rx-lx).max(0);
+                choice_widths(&mut ws,room,gap,sc(112).min(room/3));
                 let mut x = rx - ws.iter().sum::<i32>() - gaps;
                 let pill = sc(28);
                 for (k, o) in opts.iter().enumerate() {
@@ -793,8 +809,12 @@ unsafe fn paint(h: HWND) {
             Kind::Head => {}
         }
         let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认") } else { r.hint.as_str() };
+        let stacked=!hint.is_empty() && !matches!(r.kind,Kind::Choice(..));
         let mut hint_w = 0;
-        if !hint.is_empty() {
+        if stacked {
+            SelectObject(dc,f_small);
+            text(dc,hint,RECT{left:lx,top:cy+sc(1),right:rx,bottom:rc.bottom-sc(3)},if hint=="BETA" || r.confirm{i18n::style::BAD}else{p.dim},DT_LEFT);
+        } else if !hint.is_empty() {
             SelectObject(dc, f_small);
             hint_w = text_size(dc, f_small, hint).0.min((rx - lx).max(0) / 2);
             text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
@@ -802,7 +822,7 @@ unsafe fn paint(h: HWND) {
         }
         SelectObject(dc, f_body);
         if rx - hint_w > lx {
-            text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
+            text(dc,&r.label,RECT{left:lx,right:rx-hint_w,bottom:if stacked{cy+sc(2)}else{rc.bottom},..rc},label_c,DT_LEFT);
         }
         hits.push((rc, Hit::Row(i)));
     }
@@ -813,15 +833,13 @@ unsafe fn paint(h: HWND) {
         clipped_hit(r, if matches!(target, Hit::Side(_)) { sidebar } else { content })
             .map(|r| (r, target))
     }).collect());
-    BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
+    if buffer.is_some(){BitBlt(wdc,0,0,cw,ch,dc,0,0,SRCCOPY);}
+    if !of.is_null() && of as isize != -1 {SelectObject(dc,of);}
     for f in [f_body, f_title, f_small, f_head, f_glyph] {
         DeleteObject(f);
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(h, &ps);
+    drop(buffer);
+    EndPaint(h,&ps);
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -896,6 +914,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 mod tests {
     use super::*;
 
+    #[test]
+    fn opacity_choices_preserve_custom_and_preset_values(){
+        for current in [30,40,70,85,92,94,100]{
+            let opts=opacity_choices(current);
+            assert_eq!(opts.iter().filter(|(v,_)|*v==current).count(),1);
+            assert!(opts.windows(2).all(|p|p[0].0>p[1].0));
+        }
+    }
+    #[test]
+    fn chip_widths_reserve_label_space(){
+        let mut widths=[60;6];
+        choice_widths(&mut widths,300,4,100);
+        assert!(widths.iter().sum::<i32>()+20<=200);
+        let mut small=[48;3];
+        choice_widths(&mut small,420,4,100);
+        assert_eq!(small,[48;3]);
+    }
     #[test]
     fn macos_presets_use_dock_and_matching_caption_contrast() {
         let light = macos_theme(false);
