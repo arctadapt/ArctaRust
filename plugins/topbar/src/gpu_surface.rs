@@ -272,7 +272,7 @@ pub(super) fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
 }
 
 /// Draw only synthetic content into a caller-owned surface.
-unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32)->bool {
+unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,hover:Option<usize>)->bool {
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     if frame_layout(width,height).is_none() || dc.is_null(){return false;}
     let paint=|r:RECT,c:u32|->bool{
@@ -285,7 +285,9 @@ unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,h
     let mut ok=paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
     for (i,[x,y,w,h]) in preview_tiles(width,height).into_iter().enumerate(){
         let [l,t,r,b]=[x as i32,y as i32,(x+w) as i32,(y+h) as i32];
-        ok &= paint(RECT{left:l,top:t,right:r,bottom:b},[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i]);
+        let base=[0xf2a263u32,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i];
+        let color=if hover==Some(i){super::mix(base,0xffffff,0.25)}else{base};
+        ok &= paint(RECT{left:l,top:t,right:r,bottom:b},color);
         ok &= paint(RECT{left:l+5,top:t+5,right:r-5,bottom:t+9},0xffffff);
     }
     ok
@@ -296,7 +298,7 @@ fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
     frame_layout(width,height)?;
     unsafe{
         let mut frame=super::FrameBuffer::new(std::ptr::null_mut(),width as i32,height as i32,true)?;
-        if !paint_test_tiles(frame.dc,width,height){return None;}
+        if !paint_test_tiles(frame.dc,width,height,None){return None;}
         frame.bgrx().map(|pixels|pixels.to_vec())
     }
 }
@@ -396,9 +398,17 @@ struct PresenterHarness {
     frame:Option<super::FrameBuffer>,
     backend:Option<(Sample,PixelPresenter)>,
     try_gpu:bool,
+    hover:Option<usize>,
+    painted_hover:Option<usize>,
+    totals:UploadTotals,
 }
 impl PresenterHarness {
-    fn new()->Self{Self{frame:None,backend:None,try_gpu:true}}
+    fn new()->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,painted_hover:None,totals:UploadTotals::default()}}
+    fn set_hover(&mut self,w:u32,h:u32,x:i32,y:i32)->bool{
+        let next=tile_at(w,h,x,y);
+        if next==self.hover{return false;}
+        self.hover=next;true
+    }
     fn fallback(&mut self){
         self.backend=None;
         self.try_gpu=false;
@@ -410,7 +420,11 @@ impl PresenterHarness {
         if resized {
             self.frame=None;
             self.frame=super::FrameBuffer::new(dc,w,h,true);
-            if !self.frame.as_ref().is_some_and(|f|paint_test_tiles(f.dc,w as u32,h as u32)){
+        }
+        let changed=resized || self.painted_hover!=self.hover;
+        if changed {
+            self.painted_hover=self.hover;
+            if !self.frame.as_ref().is_some_and(|f|paint_test_tiles(f.dc,w as u32,h as u32,self.hover)){
                 self.frame=None;
                 self.fallback();
             }
@@ -418,21 +432,21 @@ impl PresenterHarness {
         if self.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
             self.fallback();
         }
-        if self.try_gpu && (resized || self.backend.is_none()) {
-            let result=(||->Result<()>{
+        if self.try_gpu {
+            let result=(||->Result<Damage>{
                 let pixels=self.frame.as_mut().and_then(|f|f.bgrx()).ok_or_else(||Error::from_hresult(E_FAIL))?;
                 if let Some((sample,presenter))=self.backend.as_mut(){
                     let visual=sample.content.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?;
-                    presenter.present(&sample.gpu,visual,w as u32,h as u32,pixels)?;
+                    presenter.present(&sample.gpu,visual,w as u32,h as u32,pixels)
                 }else{
                     let gpu=Gpu::try_new()?;
                     let presenter=PixelPresenter::new(&gpu,w as u32,h as u32,pixels,true)?;
                     let sample=gpu.attach_surface(HWND(hw),presenter.surface.clone(),false)?;
                     self.backend=Some((sample,presenter));
+                    Ok(Damage::Full)
                 }
-                Ok(())
             })();
-            if result.is_err(){self.fallback();}
+            match result{Ok(damage)=>self.totals.record(w as u32,h as u32,damage),Err(_)=>self.fallback()};
         }
         // Only the private GDI content is rendered on fallback. No foreign
         // HWND or shell state is accessed. A failed allocation draws directly.
@@ -440,7 +454,7 @@ impl PresenterHarness {
             if let Some(frame)=self.frame.as_ref(){
                 if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
             }
-            let _=paint_test_tiles(dc,w as u32,h as u32);
+            let _=paint_test_tiles(dc,w as u32,h as u32,self.hover);
         }
     }
 }
@@ -451,8 +465,8 @@ pub(super) fn presenter_preview(){
     thread_local!{
         static HARNESS:RefCell<Option<PresenterHarness>>=const{RefCell::new(None)};
     }
-    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool){
-        let name=if gpu{"ArctaRust Presenter | GPU | F: GDI fallback"}else{"ArctaRust Presenter | GDI fallback"};
+    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool,totals:UploadTotals){
+        let name=if gpu{format!("GPU | full {} partial {} skipped {} | {} KiB | F: GDI",totals.full,totals.partial,totals.skipped,totals.bytes/1024)}else{"ArctaRust Presenter | GDI fallback".to_string()};
         let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
         unsafe{SetWindowTextW(h,text.as_ptr());}
     }
@@ -474,29 +488,42 @@ pub(super) fn presenter_preview(){
                 let state=HARNESS.take();
                 if let Some(mut state)=state{
                     let was_gpu=state.backend.is_some();
+                    let before=state.totals;
                     if !dc.is_null() && rc.right>0 && rc.bottom>0{
                         state.update(h,dc,rc.right,rc.bottom);
                     }
                     let gpu=state.backend.is_some();
+                    let totals=state.totals;
                     EndPaint(h,&ps);
                     HARNESS.set(Some(state));
-                    if was_gpu!=gpu{title(h,gpu);}
+                    if was_gpu!=gpu || before!=totals {title(h,gpu,totals);}
                 }else{EndPaint(h,&ps);}
                 0
             }
+            WM_MOUSEMOVE=>{
+                let mut rc:RECT=std::mem::zeroed();GetClientRect(h,&mut rc);
+                let x=(l&0xffff) as i16 as i32;let y=((l>>16)&0xffff) as i16 as i32;
+                if HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_hover(rc.right.max(0) as u32,rc.bottom.max(0) as u32,x,y))){InvalidateRect(h,null(),0);}
+                0
+            }
             WM_TIMER if w==1=>{
+                let mut rc:RECT=std::mem::zeroed();GetClientRect(h,&mut rc);
+                let mut pt:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
+                let cursor=GetCursorPos(&mut pt)!=0 && ScreenToClient(h,&mut pt)!=0;
+                let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_hover(rc.right.max(0) as u32,rc.bottom.max(0) as u32,if cursor{pt.x}else{-1},if cursor{pt.y}else{-1})));
+                if changed{InvalidateRect(h,null(),0);}
                 let failed=HARNESS.with_borrow_mut(|slot|{
                     let Some(state)=slot.as_mut()else{return false};
                     if state.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
                         state.fallback();true
                     }else{false}
                 });
-                if failed{title(h,false);InvalidateRect(h,null(),0);}
+                if failed{title(h,false,UploadTotals::default());InvalidateRect(h,null(),0);}
                 0
             }
             WM_KEYDOWN if w==0x46=>{
                 HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.fallback();}});
-                title(h,false);
+                title(h,false,UploadTotals::default());
                 InvalidateRect(h,null(),0);
                 0
             }
@@ -516,7 +543,7 @@ pub(super) fn presenter_preview(){
             null_mut(),null_mut(),hi,null());
         if h.is_null(){return;}
         HARNESS.set(Some(PresenterHarness::new()));
-        title(h,false);
+        title(h,false,UploadTotals::default());
         SetTimer(h,1,1000,None);
         ShowWindow(h,SW_SHOWNORMAL);
         InvalidateRect(h,null(),0);
@@ -591,6 +618,21 @@ fn pack_tile(base:&[u8],out:&mut Vec<u8>,rect:PixelRect,highlight:bool)->bool {
 // bounding rectangle per update, with a full upload for widely spread damage.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Damage { None, Region(PixelRect), Full }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct UploadTotals{full:u64,partial:u64,skipped:u64,bytes:u64}
+impl UploadTotals {
+    fn record(&mut self,w:u32,h:u32,damage:Damage){
+        match damage{
+            Damage::None=>self.skipped=self.skipped.saturating_add(1),
+            Damage::Full=>{self.full=self.full.saturating_add(1);self.bytes=self.bytes.saturating_add(u64::from(w)*u64::from(h)*4);}
+            Damage::Region(r)=>{self.partial=self.partial.saturating_add(1);self.bytes=self.bytes.saturating_add(u64::from(r.right-r.left)*u64::from(r.bottom-r.top)*4);}
+        }
+    }
+}
+fn tile_at(w:u32,h:u32,x:i32,y:i32)->Option<usize>{
+    if frame_layout(w,h).is_none(){return None;}
+    preview_tiles(w,h).iter().position(|&[l,t,a,b]| (x as f32)>=l && (x as f32)<l+a && (y as f32)>=t && (y as f32)<t+b)
+}
 fn frame_damage(width:u32,height:u32,old:&[u8],new:&[u8])->Option<Damage>{
     let (pitch,len)=frame_layout(width,height)?;
     if old.len()!=len || new.len()!=len{return None;}
@@ -634,12 +676,12 @@ impl PixelPresenter {
         let surface=gpu.upload_frame(width,height,pixels)?;
         Ok(Self{surface,width,height,previous:track_damage.then(||pixels.to_vec()),scratch:Vec::new()})
     }
-    fn present(&mut self,gpu:&Gpu,visual:&IDCompositionVisual2,width:u32,height:u32,pixels:&[u8])->Result<()>{
+    fn present(&mut self,gpu:&Gpu,visual:&IDCompositionVisual2,width:u32,height:u32,pixels:&[u8])->Result<Damage>{
         frame_layout(width,height).filter(|(_,len)|*len==pixels.len()).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         if (width,height)==(self.width,self.height){
             let damage=self.previous.as_ref().and_then(|old|frame_damage(width,height,old,pixels)).unwrap_or(Damage::Full);
             match damage {
-                Damage::None=>return Ok(()),
+                Damage::None=>return Ok(Damage::None),
                 Damage::Full=>gpu.write_region(&self.surface,width,height,None,pixels)?,
                 Damage::Region(rect)=>{
                     if !pack_region(width,height,pixels,rect,&mut self.scratch){return Err(Error::from_hresult(E_INVALIDARG));}
@@ -648,12 +690,13 @@ impl PixelPresenter {
             }
             unsafe{gpu.desktop.Commit()?;}
             if let Some(old)=self.previous.as_mut(){old.copy_from_slice(pixels);}
+            Ok(damage)
         }else{
             let replacement=Self::new(gpu,width,height,pixels,self.previous.is_some())?;
             unsafe{visual.SetContent(&replacement.surface)?;gpu.desktop.Commit()?;}
             *self=replacement;
+            Ok(Damage::Full)
         }
-        Ok(())
     }
     fn region(&mut self,gpu:&Gpu,rect:PixelRect,pixels:&[u8])->Result<()>{
         // Explicit region clients already track damage themselves. Do not
@@ -731,6 +774,17 @@ mod tests {
         assert!(scratch.iter().all(|&x|x==10));
         assert!(!pack_tile(&base,&mut scratch,PixelRect{left:0,top:0,right:433,bottom:1},false));
         assert_eq!(scratch.capacity(),44*44*4);
+    }
+    #[test]
+    fn upload_totals_count_actual_payload_categories() {
+        let mut totals=UploadTotals::default();
+        totals.record(432,72,Damage::Full);
+        totals.record(432,72,Damage::Region(PixelRect{left:0,top:0,right:44,bottom:44}));
+        totals.record(432,72,Damage::None);
+        assert_eq!(totals,UploadTotals{full:1,partial:1,skipped:1,bytes:132160});
+        let tile=preview_tiles(432,72)[0];
+        assert_eq!(tile_at(432,72,(tile[0]+10.0) as i32,(tile[1]+10.0) as i32),Some(0));
+        assert_eq!(tile_at(432,72,-1,-1),None);
     }
     #[test]
     fn frame_damage_skips_equal_and_ignored_alpha() {
