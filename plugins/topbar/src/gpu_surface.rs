@@ -170,7 +170,7 @@ impl Gpu {
 
     fn attach_bridge(self,hwnd:HWND,overlay:bool)->Result<Sample>{
         let base=gdi_test_frame(BRIDGE_W,BRIDGE_H).ok_or_else(||Error::from_hresult(E_FAIL))?;
-        let presenter=PixelPresenter::new(&self,BRIDGE_W,BRIDGE_H,&base)?;
+        let presenter=PixelPresenter::new(&self,BRIDGE_W,BRIDGE_H,&base,false)?;
         let mut sample=self.attach_surface(hwnd,presenter.surface.clone(),false)?;
         let tiles=bridge_tiles();
         let backend=if overlay {
@@ -426,7 +426,7 @@ impl PresenterHarness {
                     presenter.present(&sample.gpu,visual,w as u32,h as u32,pixels)?;
                 }else{
                     let gpu=Gpu::try_new()?;
-                    let presenter=PixelPresenter::new(&gpu,w as u32,h as u32,pixels)?;
+                    let presenter=PixelPresenter::new(&gpu,w as u32,h as u32,pixels,true)?;
                     let sample=gpu.attach_surface(HWND(hw),presenter.surface.clone(),false)?;
                     self.backend=Some((sample,presenter));
                 }
@@ -587,33 +587,78 @@ fn pack_tile(base:&[u8],out:&mut Vec<u8>,rect:PixelRect,highlight:bool)->bool {
     }
     true
 }
+// Compare visible BGR channels, not GDI's unused fourth byte. At most one
+// bounding rectangle per update, with a full upload for widely spread damage.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Damage { None, Region(PixelRect), Full }
+fn frame_damage(width:u32,height:u32,old:&[u8],new:&[u8])->Option<Damage>{
+    let (pitch,len)=frame_layout(width,height)?;
+    if old.len()!=len || new.len()!=len{return None;}
+    let mut r=PixelRect{left:width,top:height,right:0,bottom:0};
+    for (y,(a,b)) in old.chunks_exact(pitch as usize).zip(new.chunks_exact(pitch as usize)).enumerate(){
+        if a==b{continue;}
+        for (x,(p,q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate(){
+            if p[..3]!=q[..3] {
+                r.left=r.left.min(x as u32);r.right=r.right.max(x as u32+1);
+                r.top=r.top.min(y as u32);r.bottom=r.bottom.max(y as u32+1);
+            }
+        }
+    }
+    if !r.inside(width,height){return Some(Damage::None);}
+    let area=(r.right-r.left) as u64*(r.bottom-r.top) as u64;
+    if area*5 >= width as u64*height as u64*3 {Some(Damage::Full)}else{Some(Damage::Region(r))}
+}
+fn pack_region(width:u32,height:u32,pixels:&[u8],rect:PixelRect,out:&mut Vec<u8>)->bool {
+    let Some((pitch,len))=frame_layout(width,height)else{return false};
+    if pixels.len()!=len || !rect.inside(width,height){return false;}
+    let row=(rect.right-rect.left) as usize*4;
+    out.clear();
+    for y in rect.top..rect.bottom {
+        let offset=y as usize*pitch as usize+rect.left as usize*4;
+        out.extend_from_slice(&pixels[offset..offset+row]);
+    }
+    true
+}
+
 /// Owns one initialized pixel surface. Resize replaces only this surface,
 /// not the device, HWND target, or visual tree.
 struct PixelPresenter {
     surface:IDCompositionSurface,
     width:u32,
     height:u32,
+    previous:Option<Vec<u8>>,
+    scratch:Vec<u8>,
 }
 impl PixelPresenter {
-    fn new(gpu:&Gpu,width:u32,height:u32,pixels:&[u8])->Result<Self>{
+    fn new(gpu:&Gpu,width:u32,height:u32,pixels:&[u8],track_damage:bool)->Result<Self>{
         let surface=gpu.upload_frame(width,height,pixels)?;
-        Ok(Self{surface,width,height})
+        Ok(Self{surface,width,height,previous:track_damage.then(||pixels.to_vec()),scratch:Vec::new()})
     }
     fn present(&mut self,gpu:&Gpu,visual:&IDCompositionVisual2,width:u32,height:u32,pixels:&[u8])->Result<()>{
         frame_layout(width,height).filter(|(_,len)|*len==pixels.len()).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         if (width,height)==(self.width,self.height){
-            gpu.write_region(&self.surface,width,height,None,pixels)?;
+            let damage=self.previous.as_ref().and_then(|old|frame_damage(width,height,old,pixels)).unwrap_or(Damage::Full);
+            match damage {
+                Damage::None=>return Ok(()),
+                Damage::Full=>gpu.write_region(&self.surface,width,height,None,pixels)?,
+                Damage::Region(rect)=>{
+                    if !pack_region(width,height,pixels,rect,&mut self.scratch){return Err(Error::from_hresult(E_INVALIDARG));}
+                    gpu.write_region(&self.surface,width,height,Some(rect),&self.scratch)?;
+                }
+            }
+            unsafe{gpu.desktop.Commit()?;}
+            if let Some(old)=self.previous.as_mut(){old.copy_from_slice(pixels);}
         }else{
-            // Fully initialize replacement before attaching it. On failure
-            // the caller closes the diagnostic window and keeps GDI intact.
-            let replacement=Self::new(gpu,width,height,pixels)?;
-            unsafe{visual.SetContent(&replacement.surface)?;}
+            let replacement=Self::new(gpu,width,height,pixels,self.previous.is_some())?;
+            unsafe{visual.SetContent(&replacement.surface)?;gpu.desktop.Commit()?;}
             *self=replacement;
         }
-        unsafe{gpu.desktop.Commit()?;}
         Ok(())
     }
-    fn region(&self,gpu:&Gpu,rect:PixelRect,pixels:&[u8])->Result<()>{
+    fn region(&mut self,gpu:&Gpu,rect:PixelRect,pixels:&[u8])->Result<()>{
+        // Explicit region clients already track damage themselves. Do not
+        // retain a potentially stale comparison frame across external writes.
+        self.previous=None;
         gpu.write_region(&self.surface,self.width,self.height,Some(rect),pixels)
     }
 }
@@ -688,6 +733,29 @@ mod tests {
         assert_eq!(scratch.capacity(),44*44*4);
     }
     #[test]
+    fn frame_damage_skips_equal_and_ignored_alpha() {
+        let a=vec![0u8;8*6*4];
+        let mut b=a.clone();
+        assert_eq!(frame_damage(8,6,&a,&b),Some(Damage::None));
+        for px in b.chunks_exact_mut(4){px[3]=255;}
+        assert_eq!(frame_damage(8,6,&a,&b),Some(Damage::None));
+        assert_eq!(frame_damage(8,6,&a,&[]),None);
+    }
+    #[test]
+    fn damage_bounds_and_packed_rows_are_exact() {
+        let a=vec![0u8;8*6*4];
+        let mut b=a.clone();
+        b[(2*8+3)*4]=7;b[(3*8+4)*4+2]=9;
+        let rect=PixelRect{left:3,top:2,right:5,bottom:4};
+        assert_eq!(frame_damage(8,6,&a,&b),Some(Damage::Region(rect)));
+        let mut scratch=Vec::new();
+        assert!(pack_region(8,6,&b,rect,&mut scratch));
+        assert_eq!(scratch.len(),16);
+        assert_eq!(scratch[0],7);assert_eq!(scratch[14],9);
+        b[0]=1;b[(8*6-1)*4]=1;
+        assert_eq!(frame_damage(8,6,&a,&b),Some(Damage::Full));
+    }
+    #[test]
     fn frame_layout_bounds_uploads() {
         assert_eq!(frame_layout(432,72),Some((1728,124416)));
         assert_eq!(frame_layout(0,72),None);
@@ -747,12 +815,15 @@ mod tests {
         let window=TestWindow(h);
         let gpu=Gpu::try_new().expect("hardware device");
         let frame=gdi_test_frame(432,72).expect("private DIB");
-        let mut presenter=PixelPresenter::new(&gpu,432,72,&frame).expect("surface");
+        let mut presenter=PixelPresenter::new(&gpu,432,72,&frame,true).expect("surface");
         let sample=gpu.attach_surface(HWND(window.0),presenter.surface.clone(),false).expect("target");
         let visual=sample.content.as_ref().unwrap();
         let before=presenter.surface.clone();
         presenter.present(&sample.gpu,visual,432,72,&frame).expect("same size update");
         assert_eq!(before.as_raw(),presenter.surface.as_raw());
+        let mut changed=frame.clone();changed[0]=changed[0].wrapping_add(1);
+        presenter.present(&sample.gpu,visual,432,72,&changed).expect("partial update");
+        assert_eq!(presenter.scratch.len(),4);
         assert!(presenter.present(&sample.gpu,visual,432,72,&[]).is_err());
         let resized=gdi_test_frame(360,64).expect("resized DIB");
         presenter.present(&sample.gpu,visual,360,64,&resized).expect("resized surface");
