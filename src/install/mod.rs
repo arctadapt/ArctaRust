@@ -68,7 +68,22 @@ pub(crate) fn start_lnk(name: &str) -> PathBuf {
 }
 
 pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), String> {
-    run("powershell", &["-NoProfile", "-Command", &format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{args}'; $s.Save()", lnk.display(), target.display())])
+    // Pass data via the child process environment, never interpolate it into
+    // elevated PowerShell source. Preserve Unicode paths and literal arguments.
+    let script = "$ErrorActionPreference = 'Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:ARCTARUST_SHORTCUT_PATH); $s.TargetPath=$env:ARCTARUST_SHORTCUT_TARGET; $s.Arguments=$env:ARCTARUST_SHORTCUT_ARGS; $s.Save()";
+    let output = Command::new(system_command("powershell")?)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("ARCTARUST_SHORTCUT_PATH", lnk.as_os_str())
+        .env("ARCTARUST_SHORTCUT_TARGET", target.as_os_str())
+        .env("ARCTARUST_SHORTCUT_ARGS", args)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("shortcut: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("shortcut: {}", String::from_utf8_lossy(&output.stderr).trim()))
+    }
 }
 
 pub(crate) fn log(s: &str) {
@@ -155,7 +170,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
         log(&format!("{}: {rollback}", p.name));
         return Err(format!("{e} ({rollback})"));
     }
-    updater_sync(); // first install: the WinRust-update task appears (a failure is a warning)
+    updater_sync(); // retain uninstall registration; upstream scheduled updates remain disabled
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, if was { t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新") } else { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装") }, w.join(" | ")));
     let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", w.len()) };
