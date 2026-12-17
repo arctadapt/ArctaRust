@@ -1,9 +1,9 @@
 name: WinRust QA build (security UNVERIFIED)
 on:
   push:
-    branches: [security-patch]
+    branches: [security-patch, next-gen-ui]
   pull_request:
-    branches: [security-patch]
+    branches: [security-patch, next-gen-ui]
 permissions:
   contents: read
 jobs:
