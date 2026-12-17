@@ -296,7 +296,7 @@ thread_local! {
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
-    static DOCK_SPRINGS: RefCell<HashMap<i32, (Spring, u64)>> = RefCell::new(HashMap::new());
+    static DOCK_SPRINGS: RefCell<HashMap<i32, (Spring, u64, f32)>> = RefCell::new(HashMap::new());
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
@@ -2084,10 +2084,12 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
-        let (spring, last) = springs.entry(key).or_insert((Spring::default(), now));
+        let (spring, last, previous_target) = springs.entry(key).or_insert((Spring::default(), now, 0.0));
         let dt = now.saturating_sub(*last).min(250) as f32 / 1000.0;
         *last = now;
-        spring.step(target, dt);
+        // Elapsed idle time belongs to the previous target, not the new hover event.
+        spring.step(*previous_target, dt);
+        *previous_target = target;
         (spring.value(), !spring.settled(target))
     });
     if moving { BUSY.set(true); }
