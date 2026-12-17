@@ -134,7 +134,7 @@ fn name_sid(account: &str) -> Option<String> {
 /// right there.
 fn shell_sid(session: u32) -> Option<String> {
     const NAMES: [&str; 4] = ["explorer.exe", "topbar.exe", "rust-explorer.exe", "rs-shell.exe"];
-    let mut best: Option<(usize, bool, String)> = None; // (rank of the name, same session, SID)
+    let mut best: Option<(usize, String)> = None; // (rank of the name, SID in this session only)
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -148,14 +148,11 @@ fn shell_sid(session: u32) -> Option<String> {
             let name = String::from_utf16_lossy(&e.szExeFile[..len]);
             if let Some(rank) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
                 let mut s = 0u32;
-                let same = ProcessIdToSessionId(e.th32ProcessID, &mut s) != 0 && s == session;
-                if let Some(sid) = process_sid(e.th32ProcessID) {
-                    let better = match &best {
-                        None => true,
-                        Some((r, bs, _)) => (same, rank) > (*bs, *r) || (same == *bs && rank < *r),
-                    };
-                    if better {
-                        best = Some((rank, same, sid));
+                if ProcessIdToSessionId(e.th32ProcessID, &mut s) != 0 && s == session {
+                    if let Some(sid) = process_sid(e.th32ProcessID) {
+                        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                            best = Some((rank, sid));
+                        }
                     }
                 }
             }
@@ -163,13 +160,15 @@ fn shell_sid(session: u32) -> Option<String> {
         }
         CloseHandle(snap);
     }
-    best.map(|(_, _, sid)| sid)
+    best.map(|(_, sid)| sid)
 }
 
 fn detect() -> Result<Session, String> {
     unsafe {
         let mut session = 0u32;
-        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return Err("Could not determine the installer's Windows session".into());
+        }
         // The session table first: it is a query about the session, not an enumeration, so it answers even where
         // walking the process list does not (a restricted token, an unreachable WMI, an unknown shell executable).
         let sid = wts_user(session).and_then(|a| name_sid(&a)).or_else(|| shell_sid(session));
