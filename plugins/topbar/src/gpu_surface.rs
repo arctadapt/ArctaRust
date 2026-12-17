@@ -119,7 +119,7 @@ impl Gpu {
             let target = self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample { gpu:self, target, _root:root,bridge:None })
+            Ok(Sample { gpu:self, target, _root:root,content:Some(visual),bridge:None })
         }
     }
 
@@ -170,8 +170,8 @@ impl Gpu {
 
     fn attach_bridge(self,hwnd:HWND,overlay:bool)->Result<Sample>{
         let base=gdi_test_frame(BRIDGE_W,BRIDGE_H).ok_or_else(||Error::from_hresult(E_FAIL))?;
-        let surface=self.upload_frame(BRIDGE_W,BRIDGE_H,&base)?;
-        let mut sample=self.attach_surface(hwnd,surface.clone(),false)?;
+        let presenter=PixelPresenter::new(&self,BRIDGE_W,BRIDGE_H,&base)?;
+        let mut sample=self.attach_surface(hwnd,presenter.surface.clone(),false)?;
         let tiles=bridge_tiles();
         let backend=if overlay {
             // A single movable overlay; no per-hover bitmap upload.
@@ -193,7 +193,7 @@ impl Gpu {
                 BridgeBackend::Overlay{visual,_tint:tint}
             }
         } else {
-            BridgeBackend::Partial{surface,base,scratch:Vec::with_capacity(44*44*4)}
+            BridgeBackend::Partial{presenter,base,scratch:Vec::with_capacity(44*44*4)}
         };
         sample.bridge=Some(Bridge{backend,tiles,hover:None});
         Ok(sample)
@@ -247,7 +247,7 @@ impl Gpu {
             let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample {gpu:self,target,_root:root,bridge:None})
+            Ok(Sample {gpu:self,target,_root:root,content:None,bridge:None})
         }
     }
 }
@@ -413,7 +413,7 @@ fn bridge_tiles()->Vec<PixelRect>{
     }).collect()
 }
 enum BridgeBackend {
-    Partial{surface:IDCompositionSurface,base:Vec<u8>,scratch:Vec<u8>},
+    Partial{presenter:PixelPresenter,base:Vec<u8>,scratch:Vec<u8>},
     Overlay{visual:IDCompositionVisual2,_tint:IDCompositionSurface},
 }
 struct Bridge {
@@ -447,10 +447,41 @@ fn pack_tile(base:&[u8],out:&mut Vec<u8>,rect:PixelRect,highlight:bool)->bool {
     }
     true
 }
+/// Owns one initialized pixel surface. Resize replaces only this surface,
+/// not the device, HWND target, or visual tree.
+struct PixelPresenter {
+    surface:IDCompositionSurface,
+    width:u32,
+    height:u32,
+}
+impl PixelPresenter {
+    fn new(gpu:&Gpu,width:u32,height:u32,pixels:&[u8])->Result<Self>{
+        let surface=gpu.upload_frame(width,height,pixels)?;
+        Ok(Self{surface,width,height})
+    }
+    fn present(&mut self,gpu:&Gpu,visual:&IDCompositionVisual2,width:u32,height:u32,pixels:&[u8])->Result<()>{
+        frame_layout(width,height).filter(|(_,len)|*len==pixels.len()).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        if (width,height)==(self.width,self.height){
+            gpu.write_region(&self.surface,width,height,None,pixels)?;
+        }else{
+            // Fully initialize replacement before attaching it. On failure
+            // the caller closes the diagnostic window and keeps GDI intact.
+            let replacement=Self::new(gpu,width,height,pixels)?;
+            unsafe{visual.SetContent(&replacement.surface)?;}
+            *self=replacement;
+        }
+        unsafe{gpu.desktop.Commit()?;}
+        Ok(())
+    }
+    fn region(&self,gpu:&Gpu,rect:PixelRect,pixels:&[u8])->Result<()>{
+        gpu.write_region(&self.surface,self.width,self.height,Some(rect),pixels)
+    }
+}
 struct Sample {
     gpu: Gpu,
     target: IDCompositionTarget,
     _root: IDCompositionVisual2,
+    content:Option<IDCompositionVisual2>,
     bridge:Option<Bridge>,
 }
 impl Sample {
@@ -459,12 +490,12 @@ impl Sample {
         let hover=bridge_hit(&b.tiles,x,y);
         if b.hover==hover{return Ok(());}
         match &mut b.backend {
-            BridgeBackend::Partial{surface,base,scratch}=>{
+            BridgeBackend::Partial{presenter,base,scratch}=>{
                 for (index,highlight) in [(b.hover,false),(hover,true)] {
                     let Some(i)=index else{continue};
                     let rect=*b.tiles.get(i).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
                     if !pack_tile(base,scratch,rect,highlight){return Err(Error::from_hresult(E_INVALIDARG));}
-                    self.gpu.write_region(surface,BRIDGE_W,BRIDGE_H,Some(rect),scratch)?;
+                    presenter.region(&self.gpu,rect,scratch)?;
                 }
             }
             BridgeBackend::Overlay{visual,..}=>{
@@ -555,6 +586,42 @@ mod tests {
         assert_eq!(c.g,64.0/255.0);
         assert_eq!(c.b,128.0/255.0);
         assert_eq!(c.a,1.0);
+    }
+
+    // Opt-in hardware test: resize and update our own private diagnostic
+    // window, including invalid input. Does not change shell state.
+    #[test]
+    #[ignore = "requires a hardware GPU and interactive Windows compositor"]
+    fn native_pixel_presenter_resize_and_reuse_smoke() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use std::ptr::{null,null_mut};
+        struct TestWindow(windows_sys::Win32::Foundation::HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self){unsafe{DestroyWindow(self.0);}}
+        }
+        let class:Vec<u16>="STATIC".encode_utf16().chain([0]).collect();
+        let h=unsafe{CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TOOLWINDOW,
+            class.as_ptr(),null(),WS_POPUP,0,0,432,88,
+            null_mut(),null_mut(),null_mut(),null())};
+        assert!(!h.is_null());
+        let window=TestWindow(h);
+        let gpu=Gpu::try_new().expect("hardware device");
+        let frame=gdi_test_frame(432,72).expect("private DIB");
+        let mut presenter=PixelPresenter::new(&gpu,432,72,&frame).expect("surface");
+        let sample=gpu.attach_surface(HWND(window.0),presenter.surface.clone(),false).expect("target");
+        let visual=sample.content.as_ref().unwrap();
+        let before=presenter.surface.clone();
+        presenter.present(&sample.gpu,visual,432,72,&frame).expect("same size update");
+        assert_eq!(before.as_raw(),presenter.surface.as_raw());
+        assert!(presenter.present(&sample.gpu,visual,432,72,&[]).is_err());
+        let resized=gdi_test_frame(360,64).expect("resized DIB");
+        presenter.present(&sample.gpu,visual,360,64,&resized).expect("resized surface");
+        assert_eq!((presenter.width,presenter.height),(360,64));
+        assert_ne!(before.as_raw(),presenter.surface.as_raw());
+        unsafe{sample.gpu.desktop.WaitForCommitCompletion().expect("commit");}
+        drop(presenter);
+        drop(sample);
+        drop(window);
     }
 
     #[test]
