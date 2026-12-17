@@ -219,8 +219,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion }
-pub(crate) const OPTS: [(Opt, &str); 17] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, VisualProfile }
+pub(crate) const OPTS: [(Opt, &str); 18] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -238,10 +238,11 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::ClickPreview, "topbar-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
+    (Opt::VisualProfile, "topbar-visual-profile.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 17]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 18]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 17] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 18] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -254,6 +255,20 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
     let f = appdata_file(OPTS[o as usize].1);
     let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
+
+/// Persisted topbar visual policy. Balanced is the backward-compatible default.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum VisualProfile { Balanced, Performance, Aesthetic }
+impl VisualProfile {
+    fn from_setting(value:u32)->Self {
+        match value {1=>Self::Performance,2=>Self::Aesthetic,_=>Self::Balanced}
+    }
+    fn frame_ms(self)->u32 {match self {Self::Performance=>33,_=>16}}
+    fn media_seconds(self)->u32 {match self {Self::Performance=>30,Self::Balanced=>10,Self::Aesthetic=>5}}
+    fn magnification(self)->f32 {match self {Self::Performance=>0.0,Self::Balanced=>0.75,Self::Aesthetic=>1.0}}
+    fn rim_segments(self)->i32 {match self {Self::Performance=>0,Self::Balanced=>24,Self::Aesthetic=>48}}
+}
+fn visual_profile()->VisualProfile {VisualProfile::from_setting(opt(Opt::VisualProfile))}
 
 fn uses(name: &str) -> u32 {
     USAGE
@@ -1726,7 +1741,7 @@ fn refresh_status() {
         if n % 3 == 0 {
             read_wifi();
         }
-        if n % 10 == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
+        if n % (visual_profile().media_seconds() as _) == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
             quick::refresh_media();
         }
     }
@@ -2083,6 +2098,7 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn dock_hover(key: i32, on: bool) -> f32 {
+    if visual_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
@@ -2104,6 +2120,7 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn hover_progress(key: i32, on: bool) -> f32 {
+    if visual_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
     // Monotonic high-resolution clock, isolated from GetTickCount-based shell events.
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
@@ -2733,7 +2750,7 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), opt(Opt::VisualProfile)));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -2775,9 +2792,10 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
     }
     // Glass rim is rendered only on background cache misses, not on every hover frame.
-    if dock() && !vert() && h > 4 && cr.right > 4 {
+    let rim_segments=visual_profile().rim_segments();
+    if dock() && !vert() && h > 4 && cr.right > 4 && rim_segments>1 {
         let width = cr.right;
-        let segments = width.min(48);
+        let segments = width.min(rim_segments);
         for i in 0..segments {
             let left = i * width / segments;
             let right = (i + 1) * width / segments;
@@ -2880,14 +2898,17 @@ unsafe fn paint(hwnd: HWND) {
             // Smooth magnification is restricted to Dock; hit targets do not move.
             let (lift, zoom, room) = if dock() {
                 let distance = if hot >= 0 { (hot - i as i32).abs() } else { i32::MAX };
-                let tn = dock_hover(4000 + i as i32, distance == 1);
-                let tf = dock_hover(6000 + i as i32, distance == 2);
-                (sc(4), dock_zoom(th, tn, tf), sc(6))
+                let amount=visual_profile().magnification();
+                if amount==0.0 {(0,0.0,sc(6))} else {
+                    let tn = dock_hover(4000 + i as i32, distance == 1);
+                    let tf = dock_hover(6000 + i as i32, distance == 2);
+                    (sc(4), dock_zoom(th, tn, tf)*amount, sc(6))
+                }
             } else {
                 (sc(1), 0.0, sc(12))
             };
             let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
-            let base_size = if dock() { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
+            let base_size = if dock() && visual_profile()!=VisualProfile::Performance { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
             let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
@@ -2988,7 +3009,7 @@ unsafe fn paint(hwnd: HWND) {
     DeleteObject(bmp);
     DeleteDC(dc);
     if BUSY.get() {
-        SetTimer(hwnd, 4, 16, None); // next animation frame
+        SetTimer(hwnd, 4, visual_profile().frame_ms(), None); // next animation frame
     } else {
         KillTimer(hwnd, 4);
     }
@@ -4521,5 +4542,23 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn visual_profiles_default_and_cost_order() {
+        let p=VisualProfile::Performance;let b=VisualProfile::Balanced;let a=VisualProfile::Aesthetic;
+        assert_eq!(VisualProfile::from_setting(0),b);
+        assert_eq!(VisualProfile::from_setting(u32::MAX),b);
+        assert_eq!(VisualProfile::from_setting(1),p);
+        assert_eq!(VisualProfile::from_setting(2),a);
+        assert!(p.frame_ms()>b.frame_ms());
+        assert!(p.media_seconds()>b.media_seconds() && b.media_seconds()>a.media_seconds());
+        assert_eq!(p.magnification(),0.0);
+        assert!(b.magnification()<a.magnification());
+        assert!(p.rim_segments()<b.rim_segments() && b.rim_segments()<a.rim_segments());
     }
 }

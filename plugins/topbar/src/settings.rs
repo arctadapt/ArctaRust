@@ -213,6 +213,15 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     relook(true);
                 }).swatch(th.colors[0]).hint("Dock / magnify"));
             }
+            v.push(head("Visual performance"));
+            for (value,label,hint) in [(1,"Performance","Reduced motion / less visual work"),(0,"Balanced","Smooth motion / moderate detail"),(2,"Aesthetic","Full Dock magnification / detailed rim")] {
+                v.push(radio(label,VisualProfile::from_setting(value)==visual_profile(),move || {
+                    set_opt(Opt::VisualProfile,value);
+                    HV.with_borrow_mut(|v|v.clear());
+                    DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
+                    relook(false);
+                }).hint(hint));
+            }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
             let names = [
                 t!("Фон", "Background", ja: "背景", pt: "Fundo", zh: "背景"),

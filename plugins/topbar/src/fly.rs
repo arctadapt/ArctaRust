@@ -2323,7 +2323,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     DeleteObject(bmp);
     DeleteDC(dc);
     if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
+        SetTimer(hw, 2, visual_profile().frame_ms(), None); // next animation frame
     } else {
         KillTimer(hw, 2);
     }
