@@ -53,6 +53,12 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - New Rust Search installs and updates are temporarily blocked before installer side effects; fresh default selections omit Rust Search. Direct privileged service startup and installation commands in the new search binary also fail closed. Uninstall remains available; existing installed binaries and tasks are not automatically changed by this source patch.
 - This containment is not a functional per-file authorization fix. Restore search functionality only after a reviewed least-privilege architecture and tests proving that results do not expose inaccessible filenames. Validate default selection, rejection without registry/task changes, and uninstall in an isolated Windows environment. The new commit's CI is required before marking implementation verified.
 
+## Batch 3B — dependency migration integration
+
+- Candidate run 50170421062 successfully resolved both lockfiles, built Windows binaries, passed workspace and Rust Search unit tests and passed both RustSec candidate audits. The original lockfile audit in that run failed; it is not evidence against the separately resolved candidate.
+- The reviewed migration upgrades ed25519-dalek to 3.0.0 and curve25519-dalek to 5.1.0, updates withdrawn dependencies and retains the Cargo-generated lockfile changes. A separate fixed-signature regression fixture is present in the development branch.
+- Integrating the candidate does not certify the installer or approve distribution. Require a fresh build, unit tests and RustSec results for the integrated commit, plus the outstanding security and hardware gates. Remove the temporary migration job after integration; normal locked QA and RustSec checks remain mandatory.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
