@@ -4102,10 +4102,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() {
     unsafe {
         // Diagnostic only: return before shell hooks, work-area or taskbar changes.
-        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview") {
+        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview" || a=="--gpu-overlay-preview") {
             SetProcessDPIAware();
             let genie=if std::env::args().any(|a|a=="--genie-restore-preview") {Some(true)} else if std::env::args().any(|a|a=="--genie-preview") {Some(false)} else {None};
-            gpu_surface::preview(genie,std::env::args().any(|a|a=="--gpu-bridge-preview"));
+            let overlay=std::env::args().any(|a|a=="--gpu-overlay-preview");
+            let bridge=overlay||std::env::args().any(|a|a=="--gpu-bridge-preview");
+            gpu_surface::preview(genie,bridge,overlay);
             return;
         }
         if std::env::args().any(|a| a == "--restore") {

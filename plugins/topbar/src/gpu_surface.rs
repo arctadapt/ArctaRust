@@ -103,17 +103,18 @@ impl Gpu {
     fn attach_card(self, hwnd: HWND, dock_preview: bool) -> Result<Sample> {
         let (width,height) = if dock_preview { (432,72) } else { (240,64) };
         let surface = self.card(width,height,0x302820,dock_preview)?;
-        self.attach_surface(hwnd,surface)
+        self.attach_surface(hwnd,surface,true)
     }
 
-    fn attach_surface(self,hwnd:HWND,surface:IDCompositionSurface)->Result<Sample> {
+    fn attach_surface(self,hwnd:HWND,surface:IDCompositionSurface,animated:bool)->Result<Sample> {
         let root = unsafe { self.desktop.CreateVisual()? };
         let visual = unsafe { self.desktop.CreateVisual()? };
-        let animation = animation_on(&self.desktop, &[0.0, 12.0, 0.0], 0.42)
-            .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         unsafe {
             visual.SetContent(&surface)?;
-            visual.SetOffsetY(&animation)?;
+            if animated {
+                let animation=animation_on(&self.desktop,&[0.0,12.0,0.0],0.42).ok_or_else(||Error::from_hresult(E_FAIL))?;
+                visual.SetOffsetY(&animation)?;
+            }
             root.AddVisual(&visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
             let target = self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
@@ -167,13 +168,34 @@ impl Gpu {
         }
     }
 
-    fn attach_bridge(self,hwnd:HWND)->Result<Sample>{
-        let base=gdi_test_frame(432,72).ok_or_else(||Error::from_hresult(E_FAIL))?;
-        let surface=self.upload_frame(432,72,&base)?;
-        let mut sample=self.attach_surface(hwnd,surface.clone())?;
+    fn attach_bridge(self,hwnd:HWND,overlay:bool)->Result<Sample>{
+        let base=gdi_test_frame(BRIDGE_W,BRIDGE_H).ok_or_else(||Error::from_hresult(E_FAIL))?;
+        let surface=self.upload_frame(BRIDGE_W,BRIDGE_H,&base)?;
+        let mut sample=self.attach_surface(hwnd,surface.clone(),false)?;
         let tiles=bridge_tiles();
-        let scratch=Vec::with_capacity(44*44*4);
-        sample.bridge=Some(Bridge {surface,base,scratch,tiles,hover:None});
+        let backend=if overlay {
+            // A single movable overlay; no per-hover bitmap upload.
+            let tile=tiles.first().ok_or_else(||Error::from_hresult(E_FAIL))?;
+            let gpu=&sample.gpu;
+            unsafe {
+                let tint=gpu.desktop.CreateSurface(tile.right-tile.left,tile.bottom-tile.top,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                let mut offset=POINT::default();
+                let dc:ID2D1DeviceContext=tint.BeginDraw(None,&mut offset)?;
+                dc.Clear(Some(&color(0xffffff,0.12)));
+                tint.EndDraw()?;
+                let visual=gpu.desktop.CreateVisual()?;
+                visual.SetContent(&tint)?;
+                let (x,y)=overlay_position(&tiles,None).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+                visual.SetOffsetX2(x)?;
+                visual.SetOffsetY2(y)?;
+                sample._root.AddVisual(&visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
+                gpu.desktop.Commit()?;
+                BridgeBackend::Overlay{visual,_tint:tint}
+            }
+        } else {
+            BridgeBackend::Partial{surface,base,scratch:Vec::with_capacity(44*44*4)}
+        };
+        sample.bridge=Some(Bridge{backend,tiles,hover:None});
         Ok(sample)
     }
 
@@ -305,7 +327,7 @@ fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
 
 /// Preview is explicitly requested, before any shell initialization.
 /// It owns only a temporary window and never hides Explorer or reserves work area.
-pub(super) fn preview(genie: Option<bool>,bridge:bool) {
+pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool) {
     use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     use std::ptr::{null,null_mut};
     unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
@@ -322,7 +344,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
     let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let class=wide("ArctaRustGpuPreview");
-        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
+        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else if overlay {"ArctaRust GPU overlay preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
         let hi=GetModuleHandleW(null());
         let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
             hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
@@ -337,7 +359,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
             null_mut(),null_mut(),hi,null());
         if h.is_null() {return;}
         // No WARP retry; the active shell's GDI backend is untouched.
-        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h)),None=>gpu.attach_card(HWND(h),true)}) {
+        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h),overlay),None=>gpu.attach_card(HWND(h),true)}) {
             Ok(mut sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
@@ -406,12 +428,20 @@ fn bridge_tiles()->Vec<PixelRect>{
         left:x as u32,top:y as u32,right:(x+w) as u32,bottom:(y+h) as u32
     }).collect()
 }
+enum BridgeBackend {
+    Partial{surface:IDCompositionSurface,base:Vec<u8>,scratch:Vec<u8>},
+    Overlay{visual:IDCompositionVisual2,_tint:IDCompositionSurface},
+}
 struct Bridge {
-    surface:IDCompositionSurface,
-    base:Vec<u8>,
-    scratch:Vec<u8>,
+    backend:BridgeBackend,
     tiles:Vec<PixelRect>,
     hover:Option<usize>,
+}
+fn overlay_position(tiles:&[PixelRect],hover:Option<usize>)->Option<(f32,f32)> {
+    match hover {
+        Some(i)=>tiles.get(i).map(|r|(r.left as f32,r.top as f32)),
+        None=>Some((-(BRIDGE_W as f32),-(BRIDGE_H as f32))),
+    }
 }
 fn bridge_hit(tiles:&[PixelRect],x:i32,y:i32)->Option<usize>{
     tiles.iter().position(|r|r.hit(x,y))
@@ -444,13 +474,19 @@ impl Sample {
         let Some(b)=self.bridge.as_mut()else{return Ok(())};
         let hover=bridge_hit(&b.tiles,x,y);
         if b.hover==hover{return Ok(());}
-        // Restore the old tile and highlight the new one. A single commit
-        // publishes both updates. No upload occurs for unchanged hover.
-        for (index,highlight) in [(b.hover,false),(hover,true)] {
-            let Some(i)=index else{continue};
-            let rect=*b.tiles.get(i).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
-            if !pack_tile(&b.base,&mut b.scratch,rect,highlight){return Err(Error::from_hresult(E_INVALIDARG));}
-            self.gpu.write_region(&b.surface,BRIDGE_W,BRIDGE_H,Some(rect),&b.scratch)?;
+        match &mut b.backend {
+            BridgeBackend::Partial{surface,base,scratch}=>{
+                for (index,highlight) in [(b.hover,false),(hover,true)] {
+                    let Some(i)=index else{continue};
+                    let rect=*b.tiles.get(i).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+                    if !pack_tile(base,scratch,rect,highlight){return Err(Error::from_hresult(E_INVALIDARG));}
+                    self.gpu.write_region(surface,BRIDGE_W,BRIDGE_H,Some(rect),scratch)?;
+                }
+            }
+            BridgeBackend::Overlay{visual,..}=>{
+                let (x,y)=overlay_position(&b.tiles,hover).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+                unsafe{visual.SetOffsetX2(x)?;visual.SetOffsetY2(y)?;}
+            }
         }
         unsafe{self.gpu.desktop.Commit()?;}
         b.hover=hover;
@@ -469,6 +505,16 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_position_matches_tile_and_hides_outside_client() {
+        let tiles=bridge_tiles();
+        for (i,r) in tiles.iter().enumerate(){
+            assert_eq!(overlay_position(&tiles,Some(i)),Some((r.left as f32,r.top as f32)));
+        }
+        let (x,y)=overlay_position(&tiles,None).unwrap();
+        assert!(x+44.0<=0.0 && y+44.0<=0.0);
+        assert_eq!(overlay_position(&tiles,Some(999)),None);
+    }
     #[test]
     fn bridge_tile_update_is_packed_and_preserves_alpha() {
         let (_,len)=frame_layout(BRIDGE_W,BRIDGE_H).unwrap();
