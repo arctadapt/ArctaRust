@@ -152,6 +152,10 @@ thread_local! {
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    // The rendered result owns its app identities, not mutable catalog indices.
+    static DISPLAYED: RefCell<Vec<(String,Vec<u16>)>> = const { RefCell::new(Vec::new()) };
+    static DISPLAY_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static APP_HITS: RefCell<Vec<(RECT,usize)>> = const { RefCell::new(Vec::new()) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
     static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
@@ -462,7 +466,7 @@ fn find_loose_exes(hw: HWND) {
     });
 }
 
-fn filtered() -> Vec<usize> {
+fn filtered() -> Vec<(String,Vec<u16>)> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
     if q.is_empty() {
@@ -483,7 +487,7 @@ fn filtered() -> Vec<usize> {
             })
             .collect();
         let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
-        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap());
+        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap()).into_iter().filter_map(|i| apps.get(i).cloned()).collect();
     }
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
@@ -498,8 +502,25 @@ fn filtered() -> Vec<usize> {
         })
         .collect();
     v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-    v.into_iter().map(|x| x.2).collect()
+    v.into_iter().filter_map(|x| apps.get(x.2).cloned()).collect()
 }
+
+fn displayed_app(i: usize) -> Option<(String,Vec<u16>)> {
+    let current = QUERY.with_borrow(|q| DISPLAY_QUERY.with_borrow(|d| d == q));
+    if !current { return None; }
+    DISPLAYED.with_borrow(|v| v.get(i).cloned())
+}
+
+fn visible_offset(offset:usize,count:usize,capacity:usize)->usize {
+    offset.min(count.saturating_sub(capacity))
+}
+
+fn scroll_selection(sel:usize,offset:usize,count:usize,capacity:usize)->usize {
+    if count==0 || capacity==0 { return 0; }
+    let start=visible_offset(offset,count,capacity);
+    sel.clamp(start,start.saturating_add(capacity-1).min(count-1))
+}
+
 
 /// The built-in panel through the video driver (`\\.\LCD`, what Windows' own slider talks to): needs no admin rights and no
 /// PowerShell. IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS 0x230498 answers (policy, AC %, DC %); IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS
@@ -982,12 +1003,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             menu_rows().0.into_iter().enumerate().map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
-            let f = filtered();
+            let count=DISPLAYED.with_borrow(|v|v.len());
             let grid=launchpad();
             let capacity=visible_apps(grid);
-            let s = SCROLL.get().min(f.len().saturating_sub(capacity));
-            SCROLL.set(s);
-            let mut v: Vec<_> = (0..capacity).filter(|i| s + i < f.len()).map(|i| {
+            let s=visible_offset(SCROLL.get(),count,capacity);
+            let mut v: Vec<_> = (0..capacity).filter(|i| s + i < count).map(|i| {
                 let (l,t,rr,b)=app_bounds(w,list_y(),i,grid);
                 (r(l,t,rr,b), Act::App(s+i))
             }).collect();
@@ -1002,7 +1022,13 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
-    rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    let contains=|r:&RECT| x>=r.left && x<r.right && y>=r.top && y<r.bottom;
+    if k==Kind::Start {
+        let control=rects(k).into_iter().rev().find(|(r,a)|!matches!(a,Act::App(_))&&contains(r));
+        if control.is_some(){return control;}
+        return APP_HITS.with_borrow(|hits| hits.iter().find(|(r,_)|contains(r)).map(|(r,i)|(*r,Act::App(*i))));
+    }
+    rects(k).into_iter().rev().find(|(r,_)|contains(r))
 }
 
 // ---------- open / close ----------
@@ -1281,6 +1307,9 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
         SELALL.set(false);
         SCROLL.set(0);
         SEL.set(0);
+        DISPLAYED.with_borrow_mut(|v|v.clear());
+        DISPLAY_QUERY.set(String::new());
+        APP_HITS.with_borrow_mut(|v|v.clear());
         PASS.set(None);
         NOTE.set(String::new());
         CONFIRM.set(-1);
@@ -1366,7 +1395,11 @@ unsafe fn wifi_radio_wlan(on: bool) {
 
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
 unsafe fn launch(i: usize) -> bool {
-    let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
+    let Some(app)=displayed_app(i) else {return false};
+    launch_app(&app)
+}
+
+unsafe fn launch_app(app:&(String,Vec<u16>))->bool {
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
@@ -1382,7 +1415,8 @@ unsafe fn launch(i: usize) -> bool {
 
 /// Right-click menu of a Start app: open, open as administrator, show the shortcut's folder.
 unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
-    let Some(lnk) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| a.1.clone())) else { return };
+    let Some(app)=displayed_app(i) else {return};
+    let lnk=app.1.clone();
     let m = CreatePopupMenu();
     let path = wstr(&lnk);
     if path.starts_with(GROUP) {
@@ -1407,7 +1441,7 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
     DestroyMenu(m);
     match cmd {
-        1 => _ = launch(i),
+        1 => _ = launch_app(&app),
         2 => {
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
@@ -2092,6 +2126,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
             });
         }
         Kind::Start => {
+            let next=filtered();
+            let capacity=visible_apps(launchpad());
+            let offset=visible_offset(SCROLL.get(),next.len(),capacity);
+            SCROLL.set(offset);
+            SEL.set(scroll_selection(SEL.get(),offset,next.len(),capacity));
+            DISPLAY_QUERY.set(QUERY.with_borrow(|q|q.clone()));
+            DISPLAYED.set(next);
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
@@ -2128,7 +2169,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 SelectObject(dc, f_txt);
                 text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
             }
-            let f = filtered();
+            let f=DISPLAYED.with_borrow(|v|v.clone());
             if f.is_empty() {
                 if q.is_empty() {
                     text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
@@ -2140,12 +2181,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
             let rs = rects(k);
             let grid=launchpad();
-            let apps = APPS.lock().unwrap();
+            APP_HITS.set(rs.iter().filter_map(|(r,a)| if let Act::App(i)=a {Some((*r,*i))}else{None}).collect());
             for (rc, a) in &rs {
                 match *a {
                     Act::App(i) => {
-                        // the list is reloaded on a background thread: an index from a moment ago may be gone
-                        let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                        // The same owned result is used for painting and activation.
+                        let Some(app)=f.get(i) else {continue};
                         // the row that was just pinned pulses in the accent colour for a moment
                         let pulse = JUST.with_borrow(|j| {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
@@ -2381,11 +2422,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 Kind::Start => {
                     let grid=launchpad();
                     let step=if grid {GRID_COLS} else {2};
-                    let n=filtered().len();
+                    let n=DISPLAYED.with_borrow(|v|v.len());
                     let capacity=visible_apps(grid);
-                    let offset=if up {SCROLL.get().saturating_sub(step)} else {(SCROLL.get()+step).min(n.saturating_sub(capacity))};
+                    let proposed=if up {SCROLL.get().saturating_sub(step)} else {SCROLL.get().saturating_add(step)};
+                    let offset=visible_offset(proposed,n,capacity);
                     SCROLL.set(offset);
-                    if grid && n>0 { SEL.set(SEL.get().clamp(offset,(offset+capacity-1).min(n-1))); }
+                    SEL.set(scroll_selection(SEL.get(),offset,n,capacity));
                 }
                 _ => {}
             }
@@ -2393,8 +2435,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize || (launchpad() && (wp == VK_LEFT as usize || wp == VK_RIGHT as usize))) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
-            let n = filtered().len();
-            if n > 0 {
+            let n=DISPLAYED.with_borrow(|v|v.len());
+            if n>0 {
                 let grid=launchpad();
                 let s=selection_step(SEL.get(),n,wp as u16,grid);
                 SEL.set(s);
@@ -2614,5 +2656,27 @@ mod launchpad_tests {
         assert_eq!(selection_step(7,30,VK_RIGHT,true),8);
         assert_eq!(selection_step(29,30,VK_DOWN,true),29);
         assert_eq!(selection_step(2,30,VK_DOWN,false),3);
+    }
+}
+
+#[cfg(test)]
+mod result_stability_tests {
+    use super::*;
+    #[test]
+    fn stale_scroll_is_bounded_after_catalog_shrinks() {
+        assert_eq!(visible_offset(80,3,20),0);
+        assert_eq!(scroll_selection(80,80,3,20),2);
+        assert_eq!(scroll_selection(5,80,0,20),0);
+        assert_eq!(scroll_selection(2,20,30,20),10);
+    }
+    #[test]
+    fn displayed_app_owns_identity_and_rejects_unpainted_query() {
+        QUERY.set("a".into());
+        DISPLAY_QUERY.set("a".into());
+        let original=("App A".to_string(),vec![65,0]);
+        DISPLAYED.set(vec![original.clone()]);
+        assert_eq!(displayed_app(0),Some(original));
+        QUERY.set("b".into());
+        assert_eq!(displayed_app(0),None);
     }
 }
