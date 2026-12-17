@@ -36,6 +36,11 @@ pub struct Theme {
 }
 
 pub fn theme(dark: bool) -> Theme {
+    let base = base_theme(dark);
+    if winrust_common::visual_material::enabled() { dock_theme(base) } else { base }
+}
+
+fn base_theme(dark: bool) -> Theme {
     if dark {
         Theme {
             dark,
@@ -69,6 +74,40 @@ pub fn theme(dark: bool) -> Theme {
             heat1: Rgb(102, 166, 240),
             warn: Rgb(178, 110, 0),
             bad: Rgb(215, 0, 21),
+        }
+    }
+}
+
+fn dock_theme(mut th: Theme) -> Theme {
+    use winrust_common::visual_material as material;
+    let rgb = |c:u32| Rgb(c as u8,(c>>8) as u8,(c>>16) as u8);
+    let bg=th.bg.c();
+    // Honor the task manager's own light/dark preference rather than
+    // forcing the shell palette. Keep heatmap and alert colors intact.
+    th.nav=rgb(material::sidebar(bg));
+    th.panel=rgb(material::surface(bg));
+    th.border=rgb(material::rim(bg));
+    th.sel=rgb(material::selection(bg,th.accent.c()));
+    th.hover=th.nav.lerp(th.text,0.06);
+    th
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+    #[test]
+    fn dock_theme_preserves_monitor_semantics() {
+        for dark in [false,true] {
+            let base=base_theme(dark);
+            let th=dock_theme(base);
+            assert_eq!(th.dark,dark);
+            assert_eq!(th.text,base.text);
+            assert_eq!(th.heat0,base.heat0);
+            assert_eq!(th.heat1,base.heat1);
+            assert_eq!(th.warn,base.warn);
+            assert_eq!(th.bad,base.bad);
+            assert_ne!(th.sel,th.bg);
+            assert_ne!(th.border,th.bg);
         }
     }
 }

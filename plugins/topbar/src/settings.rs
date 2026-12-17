@@ -492,9 +492,10 @@ unsafe fn frame(h: HWND) {
     let p = pal();
     let set = |attr: u32, v: u32| windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, &v as *const u32 as _, 4);
     set(20, dark_caption(p.bg) as u32); // follow the actual background, including custom colours
-    set(35, mix(p.bg, p.text, 0.03)); // caption: one surface with the section list
+    let material=winrust_common::visual_material::enabled();
+    set(35, if material { winrust_common::visual_material::sidebar(p.bg) } else { mix(p.bg, p.text, 0.03) });
     set(36, p.text);
-    set(34, mix(p.bg, p.text, 0.1));
+    set(34, if material { winrust_common::visual_material::rim(p.bg) } else { mix(p.bg, p.text, 0.1) });
     set(33, if style().square() { 1 } else { 2 });
 }
 
@@ -619,7 +620,9 @@ unsafe fn paint(h: HWND) {
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
-    let (card, side, line) = (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1));
+    use winrust_common::visual_material as material;
+    let glass=material::enabled();
+    let (card, side, line) = if glass { (material::surface(p.bg),material::sidebar(p.bg),material::rim(p.bg)) } else { (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1)) };
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -643,9 +646,10 @@ unsafe fn paint(h: HWND) {
         let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
         let sel = i == SEC.get();
         if sel || hov == Some(Hit::Side(i)) {
-            fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, rr(16));
+            let selected=if glass {material::selection(side,p.accent)} else {line};
+            fill(dc, r, if sel { selected } else { mix(side, p.text, 0.05) }, rr(if glass {20} else {16}));
         }
-        if sel {
+        if sel && !glass {
             fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
         }
         if sel && keys && IN_SIDE.get() {
@@ -682,7 +686,11 @@ unsafe fn paint(h: HWND) {
         while i < rs.len() && rs[i].live() {
             i += 1;
         }
-        fill(dc, RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) }, card, rr(16));
+        let group=RECT {left:cl,top:y_of(s),right:crt,bottom:y_of(i)};
+        if glass {
+            fill(dc,group,line,rr(20));
+            fill(dc,RECT {left:group.left+1,top:group.top+1,right:group.right-1,bottom:group.bottom-1},card,rr(18));
+        } else { fill(dc,group,card,rr(16)); }
     }
     for (i, r) in rs.iter().enumerate() {
         let rc = RECT { left: cl, top: y_of(i), right: crt, bottom: y_of(i + 1) };
