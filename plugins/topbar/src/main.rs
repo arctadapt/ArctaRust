@@ -267,6 +267,8 @@ impl VisualProfile {
     fn media_seconds(self)->u32 {match self {Self::Performance=>30,Self::Balanced=>10,Self::Aesthetic=>5}}
     fn magnification(self)->f32 {match self {Self::Performance=>0.0,Self::Balanced=>0.75,Self::Aesthetic=>1.0}}
     fn rim_segments(self)->i32 {match self {Self::Performance=>0,Self::Balanced=>24,Self::Aesthetic=>48}}
+    fn glass_bands(self)->i32 {match self {Self::Performance=>1,Self::Balanced=>12,Self::Aesthetic=>24}}
+    fn glass_detail(self)->f32 {match self {Self::Performance=>0.0,Self::Balanced=>0.65,Self::Aesthetic=>1.0}}
 }
 fn visual_profile()->VisualProfile {VisualProfile::from_setting(opt(Opt::VisualProfile))}
 fn effective_profile(selected:VisualProfile,fullscreen:bool)->VisualProfile {
@@ -2845,16 +2847,27 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     }
     bmp = replacement;
     BG.set((dc, bmp, key));
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
-    if vert() {
+    // Cached glass-inspired body for Dock only; other themes keep their
+    // original background. No per-frame texture or desktop sampling.
+    let profile=visual_profile();
+    let lit = mix(p.bg, p.text, 0.045);
+    if dock() && !vert() {
+        let bands=profile.glass_bands().min(h).max(1);
+        for i in 0..bands {
+            let top=i*h/bands;
+            let bottom=(i+1)*h/bands;
+            let t=(i as f32+0.5)/bands as f32;
+            let c=winrust_common::visual_material::glass_body(p.bg,p.accent,t,profile.glass_detail());
+            fill(dc,RECT{left:0,top,right:cr.right,bottom},c,0);
+        }
+    } else if vert() {
         fill(dc, cr, pal().bg, 0);
     } else {
         for y in 0..h {
             fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
         }
     }
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if !dock(){winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);}
     if vert() {
         // the hairline faces the windows
         let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
@@ -2864,8 +2877,8 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     if !vert() {
         fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
     }
-    if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+    if !at_top() && !vert() && !dock() {
+        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(p.bg, p.text, 0.08), 0);
     }
     // Glass rim is rendered only on background cache misses, not on every hover frame.
     let rim_segments=visual_profile().rim_segments();
@@ -2876,8 +2889,15 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
             let left = i * width / segments;
             let right = (i + 1) * width / segments;
             let t = i as f32 / (segments - 1) as f32;
-            fill(dc, RECT { left, top: 1, right, bottom: 2 }, glass_rim_color(p.bg, t, true), 0);
-            fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, glass_rim_color(p.bg, t, false), 0);
+            let upper=glass_rim_color(p.bg,t,true);
+            let lower=glass_rim_color(p.bg,t,false);
+            fill(dc, RECT { left, top: 1, right, bottom: 2 }, upper, 0);
+            fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, lower, 0);
+            if profile==VisualProfile::Aesthetic && h>=8 {
+                let material=winrust_common::visual_material::glass_body(p.bg,p.accent,0.0,1.0);
+                let inner=winrust_common::visual_material::glass_inner_edge(material,upper,0.25);
+                fill(dc,RECT{left,top:2,right,bottom:3},inner,0);
+            }
         }
     }
     dc
@@ -4658,6 +4678,8 @@ mod profile_tests {
         assert_eq!(p.magnification(),0.0);
         assert!(b.magnification()<a.magnification());
         assert!(p.rim_segments()<b.rim_segments() && b.rim_segments()<a.rim_segments());
+        assert_eq!(p.glass_bands(),1);
+        assert!(p.glass_bands()<b.glass_bands() && b.glass_bands()<a.glass_bands());
     }
 }
 
