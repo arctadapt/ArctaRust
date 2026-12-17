@@ -5,11 +5,12 @@ mod explorer;
 mod journal;
 mod search;
 mod session;
+mod system_paths;
 mod taskmgr;
 mod tools;
 mod topbar;
 mod trial;
-pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
+pub(crate) use {explorer::*, journal::*, search::*, session::*, system_paths::*, taskmgr::*, tools::*, topbar::*, trial::*};
 
 /// Locate built-in system executables via Windows, never the caller's PATH.
 fn system_command(prog: &str) -> Result<PathBuf, String> {
@@ -58,9 +59,6 @@ pub(crate) fn soft(what: &str, r: Result<(), String>) {
     }
 }
 
-pub(crate) fn program_data() -> PathBuf {
-    PathBuf::from(env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
-}
 
 /// Start Menu shortcut: search and the bar's Start panel list Start Menu shortcuts only.
 pub(crate) fn start_lnk(name: &str) -> PathBuf {
@@ -138,9 +136,6 @@ pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, 
     r
 }
 
-pub(crate) fn program_files() -> PathBuf {
-    PathBuf::from(env::var("ProgramFiles").unwrap_or(r"C:\Program Files".into()))
-}
 
 // shortcut: Windows makes at most one restore point per 24 h and it needs System Protection on; failures are ignored.
 pub(crate) fn checkpoint() -> Result<(), String> {

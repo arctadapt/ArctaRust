@@ -66,6 +66,12 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - The shortcut builder explicitly converts empty arguments to a string. Test empty arguments, Unicode paths and non-empty literal arguments in isolated Windows.
 - Privileged filesystem paths still require trusted Windows folder resolution, ACL and reparse-point validation. No privilege expansion, release or automatic updater activation is authorized by these changes.
 
+## Batch 3B — trusted machine folder resolution
+
+- Resolve Program Files and ProgramData once at startup with the Windows Known Folder API; reject missing, non-local or reparse-point root paths instead of falling back to caller-controlled environment values.
+- Normalize those two inherited variables for legacy child code before spawning threads. Windows path-shape tests are included as a non-elevated test target.
+- This intentionally rejects redirected roots through junctions or network locations. Existing descendant directories, ACLs, race-resistant file handles and separate plugin processes still require review. Do not interpret root validation as complete filesystem containment.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
