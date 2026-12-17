@@ -103,6 +103,10 @@ impl Gpu {
     fn attach_card(self, hwnd: HWND, dock_preview: bool) -> Result<Sample> {
         let (width,height) = if dock_preview { (432,72) } else { (240,64) };
         let surface = self.card(width,height,0x302820,dock_preview)?;
+        self.attach_surface(hwnd,surface)
+    }
+
+    fn attach_surface(self,hwnd:HWND,surface:IDCompositionSurface)->Result<Sample> {
         let root = unsafe { self.desktop.CreateVisual()? };
         let visual = unsafe { self.desktop.CreateVisual()? };
         let animation = animation_on(&self.desktop, &[0.0, 12.0, 0.0], 0.42)
@@ -116,6 +120,45 @@ impl Gpu {
             self.desktop.Commit()?;
             Ok(Sample { gpu:self, target, _root:root })
         }
+    }
+
+    /// Upload opaque, top-down BGRX pixels. GDI's fourth byte is not alpha.
+    /// The upload copies the source during CreateBitmap; no borrowed memory
+    /// is retained by the composition visual.
+    fn upload_frame(&self,width:u32,height:u32,pixels:&[u8])->Result<IDCompositionSurface> {
+        use windows::Win32::Graphics::Direct2D::{
+            ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
+        };
+        let (pitch,len)=frame_layout(width,height).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        if pixels.len()!=len {return Err(Error::from_hresult(E_INVALIDARG));}
+        unsafe {
+            let surface=self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            let mut offset=POINT::default();
+            let dc:ID2D1DeviceContext=surface.BeginDraw(None,&mut offset)?;
+            let drawing=(||->Result<()>{
+                let rt:&ID2D1RenderTarget=&dc;
+                rt.SetDpi(96.0,96.0);
+                let props=D2D1_BITMAP_PROPERTIES {
+                    pixelFormat:D2D1_PIXEL_FORMAT {format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},
+                    dpiX:96.0,dpiY:96.0,
+                };
+                let image=rt.CreateBitmap(D2D_SIZE_U {width,height},Some(pixels.as_ptr().cast()),pitch,&props)?;
+                let dest=D2D_RECT_F {left:offset.x as f32,top:offset.y as f32,right:offset.x as f32+width as f32,bottom:offset.y as f32+height as f32};
+                rt.DrawBitmap(&image,Some(&dest),1.0,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,None);
+                Ok(())
+            })();
+            let ended=surface.EndDraw();
+            drawing?;
+            ended?;
+            Ok(surface)
+        }
+    }
+
+    fn attach_bridge(self,hwnd:HWND)->Result<Sample>{
+        let pixels=gdi_test_frame(432,72).ok_or_else(||Error::from_hresult(E_FAIL))?;
+        let surface=self.upload_frame(432,72,&pixels)?;
+        self.attach_surface(hwnd,surface)
     }
 
     // A small set of reusable opaque textures. Each Genie band receives its
@@ -182,6 +225,60 @@ fn preview_curve(values:&[f32], divisor:f32)->Vec<f32> {
     out
 }
 
+// Bound diagnostic allocation to 16 MiB; reject overflow before Win32 calls.
+fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
+    if width==0 || height==0 || width>4096 || height>4096 {return None;}
+    let pitch=width.checked_mul(4)?;
+    let len=(pitch as usize).checked_mul(height as usize)?;
+    (len<=16*1024*1024).then_some((pitch,len))
+}
+
+/// Paint a private DIB, never read the desktop or a foreign window.
+fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    use std::ptr::null_mut;
+    let (_,len)=frame_layout(width,height)?;
+    unsafe {
+        let dc=CreateCompatibleDC(null_mut());
+        if dc.is_null(){return None;}
+        let info=BITMAPINFO {bmiHeader:BITMAPINFOHEADER {
+            biSize:std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth:width as i32,biHeight:-(height as i32),biPlanes:1,biBitCount:32,
+            biCompression:BI_RGB,..std::mem::zeroed()
+        },bmiColors:[std::mem::zeroed()]};
+        let mut bits=std::ptr::null_mut();
+        let bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
+        if bmp.is_null() || bits.is_null(){
+            if !bmp.is_null(){DeleteObject(bmp);}
+            DeleteDC(dc);return None;
+        }
+        std::ptr::write_bytes(bits.cast::<u8>(),0,len);
+        let old=SelectObject(dc,bmp);
+        if old.is_null() || old as isize == -1 {DeleteObject(bmp);DeleteDC(dc);return None;}
+        // The complete frame is initialized; the color channels are all
+        // opaque when uploaded (alpha ignored by Direct2D).
+        let paint=|r:RECT,c:u32|->bool{
+            let brush=CreateSolidBrush(c);
+            if brush.is_null(){return false;}
+            let ok=FillRect(dc,&r,brush)!=0;
+            DeleteObject(brush);
+            ok
+        };
+        let mut ok=paint(RECT {left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
+        for (i,[x,y,w,h]) in preview_tiles(width,height).into_iter().enumerate(){
+            let [l,t,r,b]=[x as i32,y as i32,(x+w) as i32,(y+h) as i32];
+            ok &= paint(RECT {left:l,top:t,right:r,bottom:b},[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i]);
+            ok &= paint(RECT {left:l+5,top:t+5,right:r-5,bottom:t+9},0xffffff);
+        }
+        let flushed=GdiFlush()!=0;
+        let result=if ok && flushed {Some(std::slice::from_raw_parts(bits.cast::<u8>(),len).to_vec())}else{None};
+        SelectObject(dc,old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        result
+    }
+}
+
 fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
     let size = 44.0_f32.min((width as f32 - 32.0)/6.0 - 8.0).min(height as f32 - 16.0);
     if size < 20.0 { return Vec::new(); }
@@ -192,7 +289,7 @@ fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
 
 /// Preview is explicitly requested, before any shell initialization.
 /// It owns only a temporary window and never hides Explorer or reserves work area.
-pub(super) fn preview(genie: Option<bool>) {
+pub(super) fn preview(genie: Option<bool>,bridge:bool) {
     use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     use std::ptr::{null,null_mut};
     unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
@@ -209,7 +306,7 @@ pub(super) fn preview(genie: Option<bool>) {
     let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let class=wide("ArctaRustGpuPreview");
-        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else {"ArctaRust GPU Dock preview"});
+        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
         let hi=GetModuleHandleW(null());
         let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
             hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
@@ -224,7 +321,7 @@ pub(super) fn preview(genie: Option<bool>) {
             null_mut(),null_mut(),hi,null());
         if h.is_null() {return;}
         // No WARP retry; the active shell's GDI backend is untouched.
-        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None=>gpu.attach_card(HWND(h),true)}) {
+        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h)),None=>gpu.attach_card(HWND(h),true)}) {
             Ok(sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
@@ -282,6 +379,19 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_layout_bounds_uploads() {
+        assert_eq!(frame_layout(432,72),Some((1728,124416)));
+        assert_eq!(frame_layout(0,72),None);
+        assert_eq!(frame_layout(4096,4096),None);
+        assert_eq!(frame_layout(u32::MAX,72),None);
+    }
+    #[test]
+    fn gdi_frame_has_expected_bgr_channels() {
+        let frame=gdi_test_frame(432,72).expect("private DIB");
+        assert_eq!(frame.len(),124416);
+        assert_eq!(&frame[0..3],&[0x30,0x28,0x20]);
+    }
     #[test]
     fn preview_curve_preserves_duration_and_scale() {
         let values:Vec<f32>=(0..=32).map(|i|i as f32).collect();
