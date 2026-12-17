@@ -1226,6 +1226,7 @@ pub fn close() {
     if h.is_null() {
         return;
     }
+    release_paint_resources(h);
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
@@ -1688,6 +1689,39 @@ pub use winrust_common::power::sleep_now;
 
 // ---------- painting ----------
 
+thread_local! {
+    static PAINT_BUFFER: RefCell<Option<(HWND,FrameBuffer)>> = const {RefCell::new(None)};
+    static PAINT_FONTS: RefCell<Option<(HWND,u64,FlyFonts)>> = const {RefCell::new(None)};
+}
+
+struct FlyFonts([HFONT;9]);
+impl Drop for FlyFonts {
+    fn drop(&mut self){unsafe{for f in self.0 {if !f.is_null(){DeleteObject(f);}}}}
+}
+
+/// Drop only the specified panel's resources: the closing ghost must not
+/// discard a newly opened panel's buffer or fonts.
+fn release_paint_resources(hw:HWND){
+    PAINT_BUFFER.with_borrow_mut(|slot|{if slot.as_ref().is_some_and(|(owner,_)|*owner==hw){*slot=None;}});
+    PAINT_FONTS.with_borrow_mut(|slot|{if slot.as_ref().is_some_and(|(owner,_,_)|*owner==hw){*slot=None;}});
+}
+unsafe fn panel_frame(hw:HWND,wdc:HDC,w:i32,h:i32)->Option<FrameBuffer>{
+    let cached=PAINT_BUFFER.take();
+    if let Some((owner,buffer))=cached {
+        if owner==hw && buffer.matches(w,h,false){return Some(buffer);}
+    }
+    FrameBuffer::new(wdc,w,h,false)
+}
+unsafe fn panel_fonts(hw:HWND)->(u64,FlyFonts){
+    let key=key_of((ui_face(),winrust_common::style::icon_face(),sc(13),SCALE.get().to_bits()));
+    if let Some((owner,previous,fonts))=PAINT_FONTS.take(){
+        if owner==hw && previous==key{return (key,fonts);}
+    }
+    let (face,gface)=(wide(ui_face()),wide(winrust_common::style::icon_face()));
+    let font=|f:&[u16],px:i32,wt:i32|CreateFontW(-sc(px),0,0,0,wt,0,0,0,1,0,0,5,0,f.as_ptr());
+    (key,FlyFonts([font(&face,13,400),font(&face,12,400),font(&gface,16,400),font(&face,15,600),font(&face,34,600),font(&face,13,600),font(&face,18,700),font(&gface,11,400),font(&face,12,600)]))
+}
+
 /// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
     let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
@@ -1737,8 +1771,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
+    if wdc.is_null() || cr.right<=0 || cr.bottom<=0 {
+        KillTimer(hw,2);
+        EndPaint(hw,&ps);
+        return;
+    }
+    let frame=panel_frame(hw,wdc,cr.right,cr.bottom);
+    let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     let q=render_profile().glass_detail();
     let panel_edge=if dock(){mix(pal().line,glass_rim_color(pal().bg,0.5,true),q)}
         else if style().light(){mix(pal().bg,pal().dim,0.3)}else{mix(pal().bg,pal().text,0.12)};
@@ -1747,10 +1786,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
     fill(dc,inset(cr,1),panel,sc(16));
     if !dock(){winrust_common::style::backdrop(dc,inset(cr,1),sc(100) as f32/100.0);}
     SetBkMode(dc, TRANSPARENT as i32);
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_txt, f_small, f_glyph, f_title, f_big) = (font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600));
-    let (f_semi, f_head, f_gs, f_label) = (font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600));
+    let (font_key,fonts)=panel_fonts(hw);
+    let [f_txt,f_small,f_glyph,f_title,f_big,f_semi,f_head,f_gs,f_label]=fonts.0;
     let card = card();
     let of = SelectObject(dc, f_txt);
     let (w, h) = size(k);
@@ -2328,16 +2365,15 @@ unsafe fn paint(hw: HWND, k: Kind) {
         }
     }
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
-        DeleteObject(f);
+    if !of.is_null() && of as isize != -1 {SelectObject(dc,of);}
+    let live=FH.get()==hw && IsWindowVisible(hw)!=0;
+    if let Some(frame)=frame {
+        BitBlt(wdc,0,0,cr.right,cr.bottom,dc,0,0,SRCCOPY);
+        if live {PAINT_BUFFER.set(Some((hw,frame)));}
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hw, 2, visual_profile().frame_ms(), None); // next animation frame
+    if live && fonts.0.iter().all(|f|!f.is_null()) {PAINT_FONTS.set(Some((hw,font_key,fonts)));}
+    if BUSY.get() && live {
+        SetTimer(hw, 2, render_profile().frame_ms(), None); // next animation frame
     } else {
         KillTimer(hw, 2);
     }
@@ -2347,6 +2383,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg==WM_NCDESTROY {release_paint_resources(hw);}
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
         return 0;
@@ -2379,7 +2416,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_DROPFILES => on_files(hw, wp as HDROP),
         WM_TIMER if wp == 2 => {
-            InvalidateRect(hw, null(), 0);
+            if IsWindowVisible(hw)==0 {KillTimer(hw,2);release_paint_resources(hw);}else{InvalidateRect(hw,null(),0);}
         }
         WM_TIMER => {
             if k==Kind::Start {
@@ -2758,5 +2795,38 @@ mod refresh_tests {
         assert!(results_dirty(11,10,"app","app"));
         assert!(results_dirty(10,10,"app2","app"));
         assert!(results_dirty(1,0,"",""));
+    }
+}
+
+#[cfg(test)]
+mod panel_resource_tests {
+    use super::*;
+    #[test]
+    fn cached_panel_resources_are_owner_scoped() {
+        unsafe {
+            let screen=GetDC(null_mut());
+            assert!(!screen.is_null());
+            // Opaque keys only: no calls are made against these window handles.
+            let owner=1usize as HWND;
+            let other=2usize as HWND;
+            let first=panel_frame(owner,screen,64,32).unwrap();
+            let bitmap=first.bitmap;
+            PAINT_BUFFER.set(Some((owner,first)));
+            release_paint_resources(other);
+            let second=panel_frame(owner,screen,64,32).unwrap();
+            assert_eq!(second.bitmap,bitmap);
+            PAINT_BUFFER.set(Some((owner,second)));
+            let (key,fonts)=panel_fonts(owner);
+            assert!(fonts.0.iter().all(|f|!f.is_null()));
+            let handles=fonts.0;
+            PAINT_FONTS.set(Some((owner,key,fonts)));
+            let (key,reused)=panel_fonts(owner);
+            assert_eq!(reused.0,handles);
+            PAINT_FONTS.set(Some((owner,key,reused)));
+            release_paint_resources(owner);
+            assert!(PAINT_BUFFER.with_borrow(|s|s.is_none()));
+            assert!(PAINT_FONTS.with_borrow(|s|s.is_none()));
+            ReleaseDC(null_mut(),screen);
+        }
     }
 }
