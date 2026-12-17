@@ -1279,6 +1279,7 @@ pub fn close() {
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
+        if !animate_ui(){DestroyWindow(h);return;}
         GHOST_FROM_TOP.set(from_top);
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
@@ -1305,6 +1306,7 @@ unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
     if hw == g {
+        if !animate_ui(){kill_ghost();return;}
         let duration = if dock() { 100.0 } else { 150.0 };
         let t = (now.saturating_sub(gt0) as f32 / duration).min(1.0);
         // MIT WacOS panel-out exponential curve (see attribution in main.rs).
@@ -1318,8 +1320,8 @@ unsafe fn anim_step(hw: HWND) {
         let age = now.saturating_sub(T0.get()) as f32;
         let quick = FLY.get() == Some(Kind::Quick);
         let duration = if dock() { if quick { 250.0 } else { 80.0 } } else { 220.0 };
-        let t = (age / duration).min(1.0);
-        let p = if dock() { if quick { visual_bezier(t, 0.0, 0.0, 0.58, 1.0) } else { glass_panel_progress(age) } } else { 1.0 - (1.0 - t).powi(3) };
+        let t = if animate_ui(){(age/duration).min(1.0)}else{1.0};
+        let p = if t>=1.0{1.0}else if dock() { if quick { visual_bezier(t, 0.0, 0.0, 0.58, 1.0) } else { glass_panel_progress(age) } } else { 1.0 - (1.0 - t).powi(3) };
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + slide_offset(1.0 - p, sc(14), MENU_ANCHOR.get().is_some()), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1450,10 +1452,12 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
         let (x, fy) = anchor.map(|a| menu_position(a, w, sw, sc(8), k == Kind::Start)).unwrap_or((x, fy));
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + slide_offset(1.0, sc(14), anchor.is_some()), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let animated=animate_ui();
+        let offset=if animated{slide_offset(1.0,sc(14),anchor.is_some())}else{0};
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy+offset, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         if hw.is_null() { return; }
         MENU_ANCHOR.set(anchor);
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        SetLayeredWindowAttributes(hw,0,if animated{0}else{255},LWA_ALPHA);
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1468,8 +1472,8 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
-        SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, 15, None);
+        SetTimer(hw,1,1000,None);
+        if animated{SetTimer(hw,3,render_profile().frame_ms(),None);}
     }
 }
 

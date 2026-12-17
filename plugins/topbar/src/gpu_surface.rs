@@ -800,6 +800,17 @@ pub(super) fn is_live_window(hwnd:windows_sys::Win32::Foundation::HWND)->bool{
     !hwnd.is_null() && LIVE_HWND.get()==hwnd
 }
 pub(super) fn release_live(){drop(LIVE.take());}
+pub(super) fn unregister_live(hwnd:windows_sys::Win32::Foundation::HWND){if is_live_window(hwnd){LIVE_HWND.set(std::ptr::null_mut());release_live();}}
+/// The existing one-second shell tick checks device health even when the
+/// cached frame is unchanged. No new worker or timer is needed.
+pub(super) unsafe fn check_live_health(hwnd:windows_sys::Win32::Foundation::HWND){
+    if !is_live_window(hwnd){return;}
+    let failed=LIVE.with_borrow(|state|state.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()));
+    if failed || !live_eligible(){
+        disable_live(hwnd);
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);
+    }
+}
 /// Disable GPU for this session on any error or incompatible settings.
 /// Keep the same HWND, input, geometry and normal taskbar recovery.
 pub(super) unsafe fn disable_live(hwnd:windows_sys::Win32::Foundation::HWND){
@@ -811,6 +822,9 @@ pub(super) unsafe fn disable_live(hwnd:windows_sys::Win32::Foundation::HWND){
     SetWindowLongW(hwnd,GWL_EXSTYLE,(style|WS_EX_LAYERED) as i32);
     SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
     super::settings::apply_opacity(hwnd);
+    // Repaint the normal redirected surface even if the failing frame was
+    // not inside WM_PAINT (e.g. idle health check or settings change).
+    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);
 }
 /// The live Dock's own, already-rendered DIB. No screen capture or
 /// foreign-window content. False means the caller must paint normally.

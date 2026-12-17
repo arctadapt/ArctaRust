@@ -268,6 +268,21 @@ fn effective_profile(selected:VisualProfile,fullscreen:bool)->VisualProfile {
     if fullscreen {VisualProfile::Performance}else{selected}
 }
 fn render_profile()->VisualProfile {effective_profile(visual_profile(),FULLSCREEN.load(Relaxed))}
+static OS_REDUCED_MOTION:AtomicBool=AtomicBool::new(false);
+fn motion_allowed(profile:VisualProfile,fullscreen:bool,system_reduced:bool)->bool{
+    profile!=VisualProfile::Performance && !fullscreen && !system_reduced
+}
+fn animate_ui()->bool{
+    motion_allowed(visual_profile(),FULLSCREEN.load(Relaxed),OS_REDUCED_MOTION.load(Relaxed))
+}
+unsafe fn refresh_motion_preference(){
+    // SPI_GETCLIENTAREAANIMATION: read the Windows accessibility preference.
+    // Read only; never change the user's animation configuration.
+    let mut enabled:i32=1;
+    if SystemParametersInfoW(0x1042,0,(&mut enabled as *mut i32).cast(),0)!=0{
+        OS_REDUCED_MOTION.store(enabled==0,Relaxed);
+    }
+}
 
 fn uses(name: &str) -> u32 {
     USAGE
@@ -2097,7 +2112,7 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn dock_hover(key: i32, on: bool) -> f32 {
-    if render_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
+    if !animate_ui() {return if on {1.0}else{0.0};}
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
@@ -2119,7 +2134,7 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn hover_progress(key: i32, on: bool) -> f32 {
-    if render_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
+    if !animate_ui() {return if on {1.0}else{0.0};}
     // Monotonic high-resolution clock, isolated from GetTickCount-based shell events.
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
@@ -2161,7 +2176,7 @@ unsafe fn press(key: i32) {
 
 /// 1.0 right after the click, easing to 0 over 320 ms (keeps the painter running meanwhile).
 unsafe fn press_t(key: i32) -> f32 {
-    if render_profile()==VisualProfile::Performance {return 0.0;}
+    if !animate_ui() {return 0.0;}
     let (k, t0) = PRESS.get();
     let t = now_ms().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 {
@@ -2173,7 +2188,7 @@ unsafe fn press_t(key: i32) -> f32 {
 
 /// 0..1 over 260 ms after a taskbar button first appears: new windows pop in instead of snapping into place.
 unsafe fn appear(key: isize) -> f32 {
-    if render_profile()==VisualProfile::Performance {return 1.0;}
+    if !animate_ui() {return 1.0;}
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
         if m.len() > 512 {
@@ -2197,7 +2212,7 @@ fn bar_off() -> i32 {
 
 unsafe fn bar_anim(hwnd: HWND) {
     BAR_T.set(now_ms());
-    SetTimer(hwnd, 5, 15, None);
+    if animate_ui(){SetTimer(hwnd,5,render_profile().frame_ms(),None);}else{bar_step(hwnd);}
 }
 
 unsafe fn bar_step(hwnd: HWND) {
@@ -2206,7 +2221,7 @@ unsafe fn bar_step(hwnd: HWND) {
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
-    let p = if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
+    let p = if !animate_ui(){target}else if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
     BAR_P.set(p);
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
@@ -4000,6 +4015,10 @@ struct ShellHookInfo {
 /// flies there instead of to the bottom left corner of the screen.
 unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let (w, l) = ((*info).hwnd, bar_layout(bar));
+    // Use the actual client origin, not the resting Dock position: the
+    // Dock may be sliding, auto-hidden or on a negative-coordinate edge.
+    let mut origin:POINT=zeroed();
+    if ClientToScreen(bar,&mut origin)==0{return;}
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
     let x = match i {
@@ -4007,12 +4026,13 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
         None => (l.x0 + l.apps.0) / 2, // no button (yet): the middle of the bar
     };
     if vert() {
-        let left = bar_x() + sc(4);
-        (*info).rc = RECT { left, top: x, right: left + bar_h() - sc(8), bottom: x + l.bw };
+        let left=origin.x+sc(4);
+        let top=origin.y+x;
+        (*info).rc=RECT{left,top,right:left+(bar_h()-sc(8)).max(1),bottom:top+l.bw.max(1)};
         return;
     }
-    let (top, x) = (bar_top() + sc(4), x + bar_x_w().0);
-    (*info).rc = RECT { left: x, top, right: x + l.bw, bottom: top + bar_h() - sc(8) };
+    let (top,x)=(origin.y+sc(4),origin.x+x);
+    (*info).rc=RECT{left:x,top,right:x+l.bw.max(1),bottom:top+(bar_h()-sc(8)).max(1)};
 }
 
 /// Screen x of the middle of a bar element, for its tooltip and menus.
@@ -4156,6 +4176,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
             refresh_status();
+            refresh_motion_preference();
+            gpu_surface::check_live_health(hwnd);
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
                 InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
@@ -4257,6 +4279,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DISPLAYCHANGE => {release_frame();place(hwnd);}
+        WM_SETTINGCHANGE if wp==0x1043 => {refresh_motion_preference();InvalidateRect(hwnd,null(),0);}
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
@@ -4267,6 +4290,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SHAppBarMessage(ABM_REMOVE, &mut ab);
             if MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
             menubar::release();
+            gpu_surface::unregister_live(hwnd);
             release_frame();
             // Delete the background DC before deleting its selected bitmap.
             let (dc,bmp,_)=BG.replace((null_mut(),null_mut(),0));
@@ -4355,6 +4379,7 @@ fn main() {
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         SetProcessDPIAware();
+        refresh_motion_preference();
         let dc = GetDC(null_mut());
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), dc);
@@ -4734,6 +4759,14 @@ mod profile_tests {
         for selected in [VisualProfile::Performance,VisualProfile::Balanced,VisualProfile::Aesthetic] {
             assert_eq!(effective_profile(selected,true),VisualProfile::Performance);
             assert_eq!(effective_profile(selected,false),selected);
+        }
+    }
+    #[test]
+    fn motion_policy_respects_accessibility_and_fullscreen(){
+        for profile in [VisualProfile::Performance,VisualProfile::Balanced,VisualProfile::Aesthetic]{
+            assert!(!motion_allowed(profile,true,false));
+            assert!(!motion_allowed(profile,false,true));
+            assert_eq!(motion_allowed(profile,false,false),profile!=VisualProfile::Performance);
         }
     }
     #[test]
