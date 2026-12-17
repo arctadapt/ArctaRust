@@ -1699,14 +1699,25 @@ unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
     fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
 }
 
+/// Shared material for Dock-mode flyout cards and their hover backgrounds.
+fn tile_material(base:u32)->u32 {
+    if !dock(){return base;}
+    let q=render_profile().glass_detail();
+    if q==0.0 {return base;}
+    let tint=glass_tile_color(base,pal().bg);
+    winrust_common::visual_material::glass_body(mix(base,tint,q),pal().accent,0.35,q)
+}
+
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
 unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
     let light = style().light();
     if dock() {
         // Port of WacOS MIT clear tile material, preblended onto our existing GDI surface.
-        let tile = glass_tile_color(base, pal().bg);
-        fill(dc, rc, glass_rim_color(base, 0.5, true), rad);
-        fill(dc, inset(rc, 1), tile, (rad - 2).max(0));
+        let q=render_profile().glass_detail();
+        if q==0.0 {fill(dc,rc,base,rad);return;}
+        let tile=tile_material(base);
+        fill(dc,rc,mix(base,glass_rim_color(base,0.5,true),q),rad);
+        fill(dc,inset(rc,1),tile,(rad-2).max(0));
         return;
     }
     if light {
@@ -1728,10 +1739,13 @@ unsafe fn paint(hw: HWND, k: Kind) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
-    let panel_edge = if dock() { glass_rim_color(pal().bg, 0.5, true) } else if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) };
-    fill(dc, cr, panel_edge, sc(16));
-    fill(dc, inset(cr, 1), pal().bg, sc(16));
-    winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
+    let q=render_profile().glass_detail();
+    let panel_edge=if dock(){mix(pal().line,glass_rim_color(pal().bg,0.5,true),q)}
+        else if style().light(){mix(pal().bg,pal().dim,0.3)}else{mix(pal().bg,pal().text,0.12)};
+    fill(dc,cr,panel_edge,sc(16));
+    let panel=if dock(){winrust_common::visual_material::glass_body(pal().bg,pal().accent,0.5,q)}else{pal().bg};
+    fill(dc,inset(cr,1),panel,sc(16));
+    if !dock(){winrust_common::style::backdrop(dc,inset(cr,1),sc(100) as f32/100.0);}
     SetBkMode(dc, TRANSPARENT as i32);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -1796,7 +1810,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 let on = states[i];
                 let base = if on { mix(card, pal().accent, 0.12) } else { card };
                 surface(dc, full, base, sc(if dock() { 24 } else { 18 }));
-                let inner = if dock() { glass_tile_color(base, pal().bg) } else { base };
+                let inner=tile_material(base);
                 g(Act::Tile(i as u8), inset(full, 1), inner, mix(inner, pal().text, 0.05), sc(if dock() { 22 } else { 16 }));
                 // the round icon badge: lit in the accent when on
                 let badge = r(tl + 12, tt + 12, tl + 44, tt + 44);
@@ -2248,7 +2262,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         });
                         let sel = i == SEL.get(); // what Enter opens
                         if grid {
-                            let base=if sel {winrust_common::visual_material::selection(pal().bg,pal().accent)} else {pal().bg};
+                            let base=if sel {winrust_common::visual_material::selection(panel,pal().accent)} else {panel};
                             if pulse>0.0 { BUSY.set(true); }
                             if sel || pulse>0.0 { fill(dc,*rc,mix(base,pal().accent,0.45*pulse),sc(14)); }
                             g(*a,*rc,base,mix(base,pal().text,0.09),sc(14));
@@ -2257,7 +2271,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             let icon=app_icon(&app.1,sz);
                             let iy=rc.top+sc(10);
                             if wstr(&app.1).starts_with(GROUP) || icon.is_null() {
-                                SelectObject(dc,f_title);
+                                SelectObject(dc,if wstr(&app.1).starts_with(GROUP){f_glyph}else{f_title});
                                 text(dc,if wstr(&app.1).starts_with(GROUP) {"\u{E8B7}"} else {"\u{25A0}"},RECT {left:cx-sz/2,top:iy,right:cx+sz/2,bottom:iy+sz},pal().accent,DT_CENTER);
                             } else {
                                 DrawIconEx(dc,cx-sz/2,iy,icon,sz,sz,0,null_mut(),DI_NORMAL);

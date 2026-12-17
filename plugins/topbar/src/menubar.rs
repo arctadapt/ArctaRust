@@ -6,6 +6,7 @@ use super::*;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    static STRIP_FONT: Cell<(HFONT,u64)> = const {Cell::new((null_mut(),0))};
     static APP_NAME: RefCell<(HWND,u64,String)> = const { RefCell::new((null_mut(),0,String::new())) };
 }
 
@@ -15,7 +16,8 @@ struct Model {
     status: String,
     time: String,
     media: Option<(String, bool)>,
-    palette: [u32; 3],
+    palette: [u32; 4],
+    profile: VisualProfile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +83,7 @@ unsafe fn snapshot() -> Model {
     let media = quick::MEDIA.lock().ok().and_then(|m| m.as_ref().filter(|m| !m.title.is_empty()).map(|m| (m.title.clone(), m.playing)));
     let p = pal();
     Model { app, status: if parts.is_empty() { "Controls".into() } else { parts.join("  ·  ") },
-        time: format!("{date}  {time}"), media, palette: [p.bg, p.text, p.line] }
+        time: format!("{date}  {time}"), media, palette: [p.bg, p.text, p.line,p.accent],profile:visual_profile() }
 }
 
 /// Only hide duplicate Dock controls once the replacement window exists.
@@ -140,6 +142,8 @@ pub(super) unsafe fn release() {
     if !w.is_null() { DestroyWindow(w); }
     MODEL.with_borrow_mut(|model| *model = None);
     APP_NAME.set((null_mut(),0,String::new()));
+    let (font,_)=STRIP_FONT.replace((null_mut(),0));
+    if !font.is_null(){DeleteObject(font);}
 }
 
 fn island_bounds(z: Zones, unit: i32) -> Option<(i32, i32)> {
@@ -156,12 +160,27 @@ unsafe fn paint_strip(hwnd: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
     let model = MODEL.with_borrow(|model| model.clone()).unwrap_or_else(|| snapshot());
-    let [bg, fg, line] = model.palette;
-    fill(dc, rc, bg, 0);
+    let [bg,fg,line,accent]=model.palette;
+    let detail=model.profile.glass_detail();
+    let material=winrust_common::visual_material::glass_body(bg,accent,0.35,detail);
+    fill(dc,rc,material,0);
+    if detail>0.0 && rc.bottom>=3 {
+        let top=winrust_common::visual_material::glass_body(bg,accent,0.0,detail);
+        fill(dc,RECT{bottom:1,..rc},top,0);
+    }
     fill(dc, RECT { top: rc.bottom - 1, ..rc }, line, 0);
-    let face = wide(ui_face());
-    let font = CreateFontW(-sc(12).max(1), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
-    let old = SelectObject(dc, font);
+    let key=key_of((ui_face(),sc(12)));
+    let (mut font,previous)=STRIP_FONT.get();
+    if font.is_null() || key!=previous {
+        let face=wide(ui_face());
+        let next=CreateFontW(-sc(12).max(1),0,0,0,500,0,0,0,1,0,0,5,0,face.as_ptr());
+        if !next.is_null(){
+            if !font.is_null(){DeleteObject(font);}
+            font=next;
+            STRIP_FONT.set((font,key));
+        }
+    }
+    let old=if font.is_null(){null_mut()}else{SelectObject(dc,font)};
     SetBkMode(dc, TRANSPARENT as i32);
     let z = zones(rc.right, sc(68));
     let label = |s: &str, bounds: (i32, i32), flags: u32| {
@@ -182,8 +201,7 @@ unsafe fn paint_strip(hwnd: HWND) {
     }
     label(&model.status, z.controls, DT_RIGHT);
     label(&model.time, z.calendar, DT_RIGHT);
-    SelectObject(dc, old);
-    DeleteObject(font);
+    if !old.is_null() && old as isize != -1 {SelectObject(dc,old);}
     EndPaint(hwnd, &ps);
 }
 
