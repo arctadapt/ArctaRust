@@ -2320,25 +2320,39 @@ unsafe fn tray_in_use() -> bool {
     IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
 }
 
+/// The pointer-dependent part of auto-hide is only evaluated when needed.
+unsafe fn pointer_keeps_bar()->bool {
+    let mut pt:POINT=zeroed();
+    if GetCursorPos(&mut pt)==0{return false;}
+    let shown=BAR_P.get()>0.0;
+    if vert(){
+        if i18n::style::side()==i18n::style::Side::Left {
+            pt.x<=0 || (pt.x<bar_h() && shown)
+        }else{
+            let sw=GetSystemMetrics(SM_CXSCREEN);
+            pt.x>=sw-1 || (pt.x>=sw-bar_h() && shown)
+        }
+    }else if at_top(){
+        pt.y<=0 || (pt.y<bar_h() && shown)
+    }else{
+        let sh=GetSystemMetrics(SM_CYSCREEN);
+        pt.y>=sh-1 || (pt.y>=sh-bar_h()-dock_gap() && shown)
+    }
+}
+
 unsafe fn fs_update(hwnd: HWND) {
-    second::update(hwnd);
-    let fs = fs_settled(fullscreen_now(hwnd));
+    // One foreground/monitor snapshot per poll for both primary and secondary bars.
+    let covered=fg_covers(hwnd);
+    second::update_covered(covered);
+    let fs=fs_settled(covered.is_some_and(|m|(m.left,m.top)==(0,0)));
     menubar::visibility(fs);
     if fs && MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
-    // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
-    // edges all the time); Win opens Start, which brings the bar with it
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    // auto-hide: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
-    let now = now_ms();
-    let sh = GetSystemMetrics(SM_CYSCREEN);
-    let sw = GetSystemMetrics(SM_CXSCREEN);
-    let over = if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
-    if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
-        DESK_T.set(now);
-    }
+    // No pointer or tray queries when fullscreen, auto-hide is unnecessary,
+    // or an open flyout already keeps the bar visible.
+    let now=now_ms();
+    let autohide=i18n::style::autohide();
+    let keep=fs || !(autohide || dock_covered()) || fly::any_open();
+    if keep || pointer_keeps_bar() || tray_in_use(){DESK_T.set(now);}
     let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
@@ -2362,7 +2376,7 @@ unsafe fn fs_update(hwnd: HWND) {
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+    let poll = autohide || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -2608,7 +2622,13 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
 unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
+    BTNS.with_borrow(|buttons|{
+        buttons.len().hash(&mut h);
+        for b in buttons {
+            (b.pin,b.icon as usize,b.wins.len()).hash(&mut h);
+            for &w in &b.wins {(w as usize,IsIconic(w)).hash(&mut h);}
+        }
+    });
     (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()

@@ -89,25 +89,53 @@ pub(crate) unsafe fn sync() {
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
 pub(crate) unsafe fn update(main: HWND) {
-    let list = bars();
-    if list.is_empty() {
-        return;
-    }
-    let covered = fg_covers(main).map(|m| [m.left, m.top, m.right, m.bottom]);
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    for (w, m) in list {
+    if BARS.with_borrow(|b|b.is_empty()){return;}
+    update_covered(fg_covers(main));
+}
+
+/// Use the same foreground snapshot as the primary bar's fullscreen poll.
+pub(crate) unsafe fn update_covered(covered:Option<RECT>){
+    let list=bars();
+    if list.is_empty(){return;}
+    let covered=covered.map(|m|[m.left,m.top,m.right,m.bottom]);
+    let autohide=i18n::style::autohide();
+    let flyout=autohide && fly::any_open();
+    let top=at_top();
+    let h=height();
+    let mut pt:POINT=zeroed();
+    let pointer=autohide && !flyout && GetCursorPos(&mut pt)!=0;
+    for (w,m) in list {
         let shown = IsWindowVisible(w) != 0;
-        let b = bar_rect(m, height(), at_top());
-        let edge = if at_top() { pt.y <= m[1] } else { pt.y >= m[3] - 1 };
-        let over = pt.x >= b[0] && pt.x < b[2] && (edge || (shown && pt.y >= b[1] && pt.y < b[3]));
-        let show = covered != Some(m) && (!i18n::style::autohide() || over || fly::any_open());
+        let b=bar_rect(m,h,top);
+        let edge=if top{pt.y<=m[1]}else{pt.y>=m[3]-1};
+        let over=pointer && pt.x>=b[0] && pt.x<b[2] && (edge || (shown && pt.y>=b[1] && pt.y<b[3]));
+        let show=should_show(covered==Some(m),autohide,over,flyout);
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 InvalidateRect(w,null(),0);
             } else {
                 ShowWindow(w, SW_HIDE);
+            }
+        }
+    }
+}
+
+fn should_show(covered:bool,autohide:bool,over:bool,flyout:bool)->bool{
+    !covered && (!autohide || over || flyout)
+}
+
+#[cfg(test)]
+mod visibility_policy_tests {
+    use super::*;
+    #[test]
+    fn fullscreen_wins_over_autohide_and_pointer(){
+        for autohide in [false,true]{
+            for over in [false,true]{
+                for flyout in [false,true]{
+                    assert!(!should_show(true,autohide,over,flyout));
+                    assert_eq!(should_show(false,autohide,over,flyout),!autohide||over||flyout);
+                }
             }
         }
     }
