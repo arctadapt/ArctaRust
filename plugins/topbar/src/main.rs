@@ -639,6 +639,7 @@ unsafe fn show_tip(s: String, cx: i32) {
 const SW_CLIP_TIMER: usize = 9;
 
 thread_local! {
+    static MISSION: Cell<bool> = const { Cell::new(false) };
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
     static SW_CARDS: RefCell<(Vec<RECT>, Vec<isize>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
     // where the pointer was when the switcher opened: a window appearing under a still pointer gets a WM_MOUSEMOVE,
@@ -660,6 +661,21 @@ unsafe fn clipped(c: &RECT) -> bool {
         || c.top > GetSystemMetrics(SM_YVIRTUALSCREEN)
         || c.right < GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)
         || c.bottom < GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+}
+
+/// A persistent overview opened from the menu strip; reuse the native DWM window cards.
+unsafe fn mission_toggle() {
+    if IsWindowVisible(SWWND.get()) != 0 {
+        SWITCHING.store(false, Relaxed);
+        alt_done(true);
+        return;
+    }
+    fly::close_now();
+    thumbs::hide_preview();
+    MISSION.set(true);
+    SWITCHING.store(true, Relaxed);
+    alt_tab(false);
+    if IsWindowVisible(SWWND.get()) == 0 { MISSION.set(false); }
 }
 
 unsafe fn alt_tab(back: bool) {
@@ -686,7 +702,7 @@ unsafe fn alt_tab(back: bool) {
         if n == 0 {
             return SWITCHING.store(false, Relaxed);
         }
-        SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
+        SW.set((v, if n == 1 || MISSION.get() { 0 } else if back { n - 1 } else { 1 }));
         SW_MON.set(mon);
         SW_PT.set(Some(cursor()));
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
@@ -718,10 +734,12 @@ unsafe fn sw_layout(sw: HWND) {
     let (scr, sch) = (mon.right - mon.left, mon.bottom - mon.top);
     let pad = sc(thumbs::GAP) + sc(4);
     let wins = SW.with_borrow(|(v, _)| v.clone());
-    let k = if opt(Opt::BigAltTab) != 0 { 5 } else { 3 }; // halves: bigger than the hover previews (#190)
-    let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, sch * 8 / 10 - 2 * pad, sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
-    rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
-    let (w, h) = (tw + 2 * pad, th + 2 * pad);
+    let overview = MISSION.get();
+    let header = if overview { sc(36) } else { 0 };
+    let k = if overview || opt(Opt::BigAltTab) != 0 { 5 } else { 3 };
+    let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, (sch * 8 / 10 - 2 * pad - header).max(1), sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
+    rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad + header, right: r.right + pad, bottom: r.bottom + pad + header });
+    let (w, h) = (tw + 2 * pad, th + 2 * pad + header);
     SW_CARDS.with_borrow_mut(|(_, ids)| thumbs::unregister(sw, ids));
     SetWindowRgn(sw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
     SetWindowPos(sw, HWND_TOPMOST, mon.left + (scr - w) / 2, mon.top + (sch - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -753,6 +771,7 @@ unsafe fn alt_close() {
 
 /// Alt released: switch to the selected window (restored if minimized). Esc: just close.
 unsafe fn alt_done(cancel: bool) {
+    MISSION.set(false);
     ShowWindow(SWWND.get(), SW_HIDE);
     KillTimer(SWWND.get(), SW_CLIP_TIMER);
     SW_CARDS.with_borrow_mut(|(r, ids)| {
@@ -801,7 +820,10 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
-            let Some(k) = at() else { return 0 };
+            let Some(k) = at() else {
+                if MISSION.get() && msg == WM_LBUTTONUP { SWITCHING.store(false, Relaxed); alt_done(true); }
+                return 0;
+            };
             SW.with_borrow_mut(|(_, i)| *i = k);
             let c = SW_CARDS.with_borrow(|(r, _)| thumbs::close_rect(&r[k]));
             if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
@@ -1699,6 +1721,9 @@ fn refresh_status() {
         if n % 3 == 0 {
             read_wifi();
         }
+        if n % 10 == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
+            quick::refresh_media();
+        }
     }
     unsafe {
         // icons of apps that died without NIM_DELETE
@@ -2255,6 +2280,7 @@ unsafe fn fs_update(hwnd: HWND) {
     second::update(hwnd);
     let fs = fs_settled(fullscreen_now(hwnd));
     menubar::visibility(fs);
+    if fs && MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
     // edges all the time); Win opens Start, which brings the bar with it
     let mut pt = POINT { x: 0, y: 0 };
@@ -4033,6 +4059,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
             SHAppBarMessage(ABM_REMOVE, &mut ab);
+            if MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
             menubar::release();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();

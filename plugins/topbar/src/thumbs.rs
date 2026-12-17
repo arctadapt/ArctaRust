@@ -118,17 +118,22 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
     GetClientRect(host, &mut r);
     let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, r.right, r.bottom));
     let ob = SelectObject(mem, bmp);
-    fill(mem, r, pal().line, sc(18));
+    let overview = host == SWWND.get() && MISSION.get();
+    let rim = if overview { winrust_common::visual_material::rim(pal().bg) } else { pal().line };
+    fill(mem, r, rim, sc(18));
     fill(mem, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(18));
     let f = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
     let of = SelectObject(mem, f);
     SetBkMode(mem, TRANSPARENT as i32);
+    if overview {
+        text(mem, "Mission Control  ·  Select a window  ·  Esc to close", RECT { left: sc(16), top: sc(8), right: r.right - sc(16), bottom: sc(38) }, pal().text, DT_CENTER);
+    }
     for (k, (&w, c)) in wins.iter().zip(rects).enumerate() {
         let on = sel == Some(k);
         if on {
             fill(mem, *c, pal().accent, sc(12));
         }
-        fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, if on { pal().active } else { pal().hover }, sc(10));
+        fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, if overview { if on { winrust_common::visual_material::selection(pal().bg, pal().accent) } else { winrust_common::visual_material::surface(pal().bg) } } else if on { pal().active } else { pal().hover }, sc(10));
         let ic = CARD_ICONS.with_borrow(|all| all.get(&(host as usize)).and_then(|icons| icons.get(k)).copied().unwrap_or(null_mut()));
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
         let t = sc(TITLE);

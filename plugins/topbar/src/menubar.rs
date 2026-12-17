@@ -13,17 +13,19 @@ struct Model {
     app: String,
     status: String,
     time: String,
+    media: Option<(String, bool)>,
     palette: [u32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action { Apps, Search, Settings, Controls, Calendar }
+enum Action { Apps, Search, Settings, Mission, Controls, Calendar }
 
 #[derive(Clone, Copy)]
 struct Zones {
     apps: (i32, i32),
     search: (i32, i32),
     settings: (i32, i32),
+    mission: (i32, i32),
     app: (i32, i32),
     controls: (i32, i32),
     calendar: (i32, i32),
@@ -31,20 +33,21 @@ struct Zones {
 
 fn zones(width: i32, unit: i32) -> Zones {
     // Shrink evenly at small resolutions, never overlap hit targets.
-    let u = unit.max(1).min((width / 9).max(1));
+    let u = unit.max(1).min((width / 10).max(1));
     let right = width.max(0);
     let calendar = ((right - 3 * u).max(0), right);
     let controls = ((calendar.0 - 3 * u).max(0), calendar.0);
     let apps = (0, u.min(controls.0));
     let search = (apps.1, (apps.1 + u).min(controls.0));
     let settings = (search.1, (search.1 + u).min(controls.0));
-    Zones { apps, search, settings, app: (settings.1, controls.0), controls, calendar }
+    let mission = (settings.1, (settings.1 + u).min(controls.0));
+    Zones { apps, search, settings, mission, app: (mission.1, controls.0), controls, calendar }
 }
 
 impl Zones {
     fn hit(self, x: i32) -> Option<Action> {
         [(self.apps, Action::Apps), (self.search, Action::Search),
-         (self.settings, Action::Settings), (self.controls, Action::Controls),
+         (self.settings, Action::Settings), (self.mission, Action::Mission), (self.controls, Action::Controls),
          (self.calendar, Action::Calendar)]
             .into_iter().find(|((a, b), _)| x >= *a && x < *b).map(|(_, action)| action)
     }
@@ -65,9 +68,10 @@ unsafe fn snapshot() -> Model {
     else if level >= 0 { parts.push(format!("Vol {level}%")); }
     if battery >= 0 { parts.push(format!("Bat {battery}%")); }
     let (time, date) = clock_texts();
+    let media = quick::MEDIA.lock().ok().and_then(|m| m.as_ref().filter(|m| !m.title.is_empty()).map(|m| (m.title.clone(), m.playing)));
     let p = pal();
     Model { app, status: if parts.is_empty() { "Controls".into() } else { parts.join("  ·  ") },
-        time: format!("{date}  {time}"), palette: [p.bg, p.text, p.line] }
+        time: format!("{date}  {time}"), media, palette: [p.bg, p.text, p.line] }
 }
 
 /// Only hide duplicate Dock controls once the replacement window exists.
@@ -127,6 +131,14 @@ pub(super) unsafe fn release() {
     MODEL.with_borrow_mut(|model| *model = None);
 }
 
+fn island_bounds(z: Zones, unit: i32) -> Option<(i32, i32)> {
+    let u = unit.max(1);
+    if z.app.1 - z.app.0 < 4 * u { return None; }
+    let w = 3 * u;
+    let right = z.app.1 - u / 4;
+    Some((right - w, right))
+}
+
 unsafe fn paint_strip(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
@@ -149,7 +161,14 @@ unsafe fn paint_strip(hwnd: HWND) {
     label("Apps", z.apps, DT_CENTER);
     label("Search", z.search, DT_CENTER);
     label("Settings", z.settings, DT_CENTER);
-    label(&model.app, z.app, DT_LEFT);
+    label("Windows", z.mission, DT_CENTER);
+    let island = model.media.as_ref().and_then(|_| island_bounds(z, sc(68)));
+    label(&model.app, (z.app.0, island.map_or(z.app.1, |i| i.0)), DT_LEFT);
+    if let (Some((left, right)), Some((title, playing))) = (island, model.media.as_ref()) {
+        let capsule = RECT { left, top: sc(3), right, bottom: rc.bottom - sc(3) };
+        fill(dc, capsule, rgb(16, 16, 19), sc(22));
+        text(dc, &format!("{}  {title}", if *playing { "Ⅱ" } else { "▶" }), RECT { left: left + sc(10), right: right - sc(10), ..capsule }, rgb(245, 245, 247), DT_LEFT);
+    }
     label(&model.status, z.controls, DT_RIGHT);
     label(&model.time, z.calendar, DT_RIGHT);
     SelectObject(dc, old);
@@ -168,6 +187,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let x = (lp & 0xffff) as i16 as i32;
             let z = zones(rc.right, sc(68));
             let anchor = |(left, right)| RECT { left, right, top: 0, bottom: rc.bottom };
+            let island = MODEL.with_borrow(|m| m.as_ref().and_then(|m| m.media.as_ref()).is_some()).then(|| island_bounds(z, sc(68))).flatten();
+            if island.is_some_and(|(a,b)| x >= a && x < b) {
+                quick::media(1);
+                refresh();
+                return 0;
+            }
             match z.hit(x) {
                 Some(Action::Apps) => fly::toggle_from_menu(fly::Kind::Start, anchor(z.apps)),
                 Some(Action::Search) => {
@@ -175,6 +200,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if !open_launcher() { fly::toggle_from_menu(fly::Kind::Start, anchor(z.search)); }
                 }
                 Some(Action::Settings) => bar_settings(),
+                Some(Action::Mission) => mission_toggle(),
                 Some(Action::Controls) => fly::toggle_from_menu(fly::Kind::Quick, anchor(z.controls)),
                 Some(Action::Calendar) => fly::toggle_from_menu(fly::Kind::Cal, anchor(z.calendar)),
                 None => {}
@@ -192,9 +218,9 @@ mod tests {
     fn zones_are_disjoint_even_on_narrow_screens() {
         for width in [0, 1, 240, 640, 1920, 3840] {
             let z = zones(width, 68);
-            let all = [z.apps, z.search, z.settings, z.app, z.controls, z.calendar];
+            let all = [z.apps, z.search, z.settings, z.mission, z.app, z.controls, z.calendar];
             assert_eq!(all[0].0, 0);
-            assert_eq!(all[5].1, width);
+            assert_eq!(all[6].1, width);
             assert!(all.iter().all(|&(a,b)| a <= b));
             assert!(all.windows(2).all(|p| p[0].1 == p[1].0));
         }
@@ -205,7 +231,11 @@ mod tests {
         assert_eq!(z.hit(0), Some(Action::Apps));
         assert_eq!(z.hit(68), Some(Action::Search));
         assert_eq!(z.hit(136), Some(Action::Settings));
+        assert_eq!(z.hit(204), Some(Action::Mission));
         assert_eq!(z.hit(400), None);
+        let (a,b) = island_bounds(z, 68).unwrap();
+        assert!(a >= z.app.0 && b <= z.app.1);
+        assert!(island_bounds(zones(640, 68), 68).is_none());
         assert_eq!(z.hit(z.controls.0), Some(Action::Controls));
         assert_eq!(z.hit(1919), Some(Action::Calendar));
         assert_eq!(z.hit(1920), None);
