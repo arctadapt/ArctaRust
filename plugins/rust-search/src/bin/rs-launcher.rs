@@ -785,6 +785,7 @@ unsafe fn apply_style(main: HWND) {
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == winrust_common::style::msg() {
         winrust_common::style::reload();
+        material::invalidate_profile();
         apply_style(h);
         InvalidateRect(h, null(), 0);
         return 0;
@@ -1808,7 +1809,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
     let glass=material::enabled();
-    let panel=if glass {cr(material::glass_chrome(pal().bg,pal().accent,0.65))}else{c_bg()};
+    let detail=if glass{material::profile().glass_detail()}else{0.0};
+    let panel=if glass {cr(material::glass_chrome(pal().bg,pal().accent,detail))}else{c_bg()};
     fill(dc,0,0,w,hgt,panel);
 
     let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
@@ -1821,7 +1823,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     if glass && w>p(22) {
         // Native Spotlight-style inset field; the existing caret and hit geometry stay intact.
         round_rect(g, p(10) as f32, p(8) as f32, (w - p(20)) as f32, p(INPUT_H - 16) as f32, 14.0 * s, c_border());
-        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::glass_card(pal().bg,pal().accent,0.65)));
+        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::glass_card(pal().bg,pal().accent,detail)));
     }
     if nrows > 0 && v.purge.is_none() {
         let y = rows_top as f32 + v.sel_f * row_h;

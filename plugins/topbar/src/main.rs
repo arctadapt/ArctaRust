@@ -238,7 +238,7 @@ pub(crate) const OPTS: [(Opt, &str); 18] = [
     (Opt::ClickPreview, "topbar-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
-    (Opt::VisualProfile, "topbar-visual-profile.txt"),
+    (Opt::VisualProfile, winrust_common::visual_material::PROFILE_FILE),
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 18]> = std::sync::OnceLock::new();
 
@@ -253,23 +253,15 @@ pub(crate) fn opt(o: Opt) -> u32 {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let saved=if v==0 {match std::fs::remove_file(f){Ok(())=>true,Err(e)=>e.kind()==std::io::ErrorKind::NotFound}}else{std::fs::write(f,v.to_string()).is_ok()};
+    if matches!(o,Opt::VisualProfile) && saved {
+        winrust_common::visual_material::invalidate_profile();
+        // Existing style notification repaints native app windows.
+        unsafe{PostMessageW(HWND_BROADCAST,winrust_common::style::msg(),0,0);}
+    }
 }
 
-/// Persisted topbar visual policy. Balanced is the backward-compatible default.
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum VisualProfile { Balanced, Performance, Aesthetic }
-impl VisualProfile {
-    fn from_setting(value:u32)->Self {
-        match value {1=>Self::Performance,2=>Self::Aesthetic,_=>Self::Balanced}
-    }
-    fn frame_ms(self)->u32 {match self {Self::Performance=>33,_=>16}}
-    fn media_seconds(self)->u32 {match self {Self::Performance=>30,Self::Balanced=>10,Self::Aesthetic=>5}}
-    fn magnification(self)->f32 {match self {Self::Performance=>0.0,Self::Balanced=>0.75,Self::Aesthetic=>1.0}}
-    fn rim_segments(self)->i32 {match self {Self::Performance=>0,Self::Balanced=>24,Self::Aesthetic=>48}}
-    fn glass_bands(self)->i32 {match self {Self::Performance=>1,Self::Balanced=>12,Self::Aesthetic=>24}}
-    fn glass_detail(self)->f32 {match self {Self::Performance=>0.0,Self::Balanced=>0.65,Self::Aesthetic=>1.0}}
-}
+use winrust_common::visual_material::VisualProfile;
 fn visual_profile()->VisualProfile {VisualProfile::from_setting(opt(Opt::VisualProfile))}
 fn effective_profile(selected:VisualProfile,fullscreen:bool)->VisualProfile {
     if fullscreen {VisualProfile::Performance}else{selected}
