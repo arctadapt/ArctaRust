@@ -8,6 +8,22 @@ use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
 thread_local! {
     static BARS: RefCell<Vec<(HWND, [i32; 4])>> = const { RefCell::new(Vec::new()) }; // window and its monitor (l, t, r, b)
     static HOT: Cell<(HWND, i32)> = const { Cell::new((null_mut(), NONE)) };
+    static FRAMES: RefCell<HashMap<HWND,FrameBuffer>> = RefCell::new(HashMap::new());
+}
+
+// One reusable buffer per visible secondary window. Do not hold the
+// map borrow during GDI calls or dispatch to another window.
+unsafe fn take_monitor_frame(hwnd:HWND,wdc:HDC,w:i32,h:i32)->Option<FrameBuffer>{
+    let cached=FRAMES.with_borrow_mut(|frames|frames.remove(&hwnd));
+    if cached.as_ref().is_some_and(|b|b.matches(w,h,false)){return cached;}
+    drop(cached);
+    FrameBuffer::new(wdc,w,h,false)
+}
+fn release_monitor_frame(hwnd:HWND){
+    drop(FRAMES.with_borrow_mut(|frames|frames.remove(&hwnd)));
+}
+fn release_monitor_frames(){
+    drop(FRAMES.take());
 }
 
 fn off_marker() -> PathBuf {
@@ -77,6 +93,9 @@ pub(crate) unsafe fn sync() {
         let made = want.iter().map(|&m| (CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, m[0], m[1], 1, 1, null_mut(), null_mut(), hi, null()), m)).collect();
         BARS.set(made);
     }
+    // A display or DPI change can invalidate the compatible DC even when
+    // pixel dimensions remain equal. Rebuild lazily on the next paint.
+    release_monitor_frames();
     for (w, m) in bars() {
         apply_opacity(w);
         let b = bar_rect(m, height(), at_top());
@@ -116,6 +135,7 @@ pub(crate) unsafe fn update_covered(covered:Option<RECT>){
                 InvalidateRect(w,null(),0);
             } else {
                 ShowWindow(w, SW_HIDE);
+                release_monitor_frame(w);
             }
         }
     }
@@ -149,6 +169,8 @@ pub(crate) unsafe fn invalidate() {
 
 /// Removes the bars and gives their strips back.
 pub(crate) unsafe fn release() {
+    release_monitor_frames();
+    HOT.set((null_mut(),NONE));
     for (w, _) in BARS.take() {
         DestroyWindow(w);
     }
@@ -282,8 +304,13 @@ unsafe fn paint(hwnd: HWND) {
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
+    if wdc.is_null() || cr.right<=0 || cr.bottom<=0 {
+        release_monitor_frame(hwnd);
+        EndPaint(hwnd,&ps);
+        return;
+    }
+    let frame=take_monitor_frame(hwnd,wdc,cr.right,cr.bottom);
+    let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -366,11 +393,14 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    if !of.is_null() && of as isize != -1 {SelectObject(dc,of);}
+    if let Some(frame)=frame {
+        BitBlt(wdc,0,0,cr.right,cr.bottom,dc,0,0,SRCCOPY);
+        if IsWindowVisible(hwnd)!=0 && BARS.with_borrow(|b|b.iter().any(|(w,_)|*w==hwnd)){
+            let old=FRAMES.with_borrow_mut(|frames|frames.insert(hwnd,frame));
+            drop(old);
+        }
+    }
     EndPaint(hwnd, &ps);
 }
 
@@ -423,6 +453,15 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
+        WM_SHOWWINDOW if wp==0=>{
+            release_monitor_frame(hwnd);
+            return DefWindowProcW(hwnd,msg,wp,lp);
+        }
+        WM_NCDESTROY=>{
+            release_monitor_frame(hwnd);
+            if HOT.get().0==hwnd{HOT.set((null_mut(),NONE));}
+            return DefWindowProcW(hwnd,msg,wp,lp);
+        }
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE => {
@@ -482,5 +521,36 @@ mod tests {
         assert_eq!(row(1000, 3, 4, 44, 96, true), (4, 44));
         let (x0, bw) = row(1000, 40, 4, 44, 96, false);
         assert!(bw < 44 && x0 >= 96 && x0 + 40 * (bw + 4) <= 1000 - 96 + 4);
+    }
+}
+
+#[cfg(test)]
+mod monitor_frame_tests {
+    use super::*;
+    #[test]
+    fn frames_are_reused_and_released_per_monitor(){
+        unsafe{
+            let dc=GetDC(null_mut());
+            assert!(!dc.is_null());
+            // Opaque keys only; no window API is called for these handles.
+            let a=1usize as HWND;
+            let b=2usize as HWND;
+            let first=take_monitor_frame(a,dc,64,32).unwrap();
+            let bitmap=first.bitmap;
+            FRAMES.with_borrow_mut(|m|m.insert(a,first));
+            let second=take_monitor_frame(b,dc,80,32).unwrap();
+            FRAMES.with_borrow_mut(|m|m.insert(b,second));
+            let reused=take_monitor_frame(a,dc,64,32).unwrap();
+            assert_eq!(reused.bitmap,bitmap);
+            FRAMES.with_borrow_mut(|m|m.insert(a,reused));
+            release_monitor_frame(b);
+            assert_eq!(FRAMES.with_borrow(|m|m.len()),1);
+            let resized=take_monitor_frame(a,dc,96,32).unwrap();
+            assert!(resized.matches(96,32,false));
+            FRAMES.with_borrow_mut(|m|m.insert(a,resized));
+            release_monitor_frames();
+            assert!(FRAMES.with_borrow(|m|m.is_empty()));
+            ReleaseDC(null_mut(),dc);
+        }
     }
 }
