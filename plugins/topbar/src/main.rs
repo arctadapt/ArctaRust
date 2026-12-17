@@ -269,6 +269,10 @@ impl VisualProfile {
     fn rim_segments(self)->i32 {match self {Self::Performance=>0,Self::Balanced=>24,Self::Aesthetic=>48}}
 }
 fn visual_profile()->VisualProfile {VisualProfile::from_setting(opt(Opt::VisualProfile))}
+fn effective_profile(selected:VisualProfile,fullscreen:bool)->VisualProfile {
+    if fullscreen {VisualProfile::Performance}else{selected}
+}
+fn render_profile()->VisualProfile {effective_profile(visual_profile(),FULLSCREEN.load(Relaxed))}
 
 fn uses(name: &str) -> u32 {
     USAGE
@@ -2098,7 +2102,7 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn dock_hover(key: i32, on: bool) -> f32 {
-    if visual_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
+    if render_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
@@ -2120,7 +2124,7 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn hover_progress(key: i32, on: bool) -> f32 {
-    if visual_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
+    if render_profile()==VisualProfile::Performance {return if on {1.0}else{0.0};}
     // Monotonic high-resolution clock, isolated from GetTickCount-based shell events.
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
@@ -2162,6 +2166,7 @@ unsafe fn press(key: i32) {
 
 /// 1.0 right after the click, easing to 0 over 320 ms (keeps the painter running meanwhile).
 unsafe fn press_t(key: i32) -> f32 {
+    if render_profile()==VisualProfile::Performance {return 0.0;}
     let (k, t0) = PRESS.get();
     let t = now_ms().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 {
@@ -2173,6 +2178,7 @@ unsafe fn press_t(key: i32) -> f32 {
 
 /// 0..1 over 260 ms after a taskbar button first appears: new windows pop in instead of snapping into place.
 unsafe fn appear(key: isize) -> f32 {
+    if render_profile()==VisualProfile::Performance {return 1.0;}
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
         if m.len() > 512 {
@@ -2218,6 +2224,7 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
+            KillTimer(hwnd,4); // no paint animation for an invisible bar
         }
     }
 }
@@ -2346,6 +2353,15 @@ unsafe fn fs_update(hwnd: HWND) {
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
+            KillTimer(hwnd,4);
+            HV.with_borrow_mut(|v|v.clear());
+            DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
+            SEEN.with_borrow_mut(|v|v.clear());
+            PRESS.set((i32::MIN,0));
+        } else {
+            // Restore the persisted profile without writing any preference.
+            InvalidateRect(hwnd,null(),0);
+            if menubar::active(){quick::refresh_media();}
         }
         bar_anim(hwnd);
     }
@@ -2560,7 +2576,7 @@ unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
     let s = view_sig();
     if s != last || (tick && quiet >= 10) {
         SIG.set((s, 0));
-        InvalidateRect(hwnd, null(), 0);
+        if IsWindowVisible(hwnd)!=0 {InvalidateRect(hwnd, null(), 0);}
         second::invalidate();
     } else if tick {
         SIG.set((s, quiet + 1));
@@ -2898,7 +2914,7 @@ unsafe fn paint(hwnd: HWND) {
             // Smooth magnification is restricted to Dock; hit targets do not move.
             let (lift, zoom, room) = if dock() {
                 let distance = if hot >= 0 { (hot - i as i32).abs() } else { i32::MAX };
-                let amount=visual_profile().magnification();
+                let amount=render_profile().magnification();
                 if amount==0.0 {(0,0.0,sc(6))} else {
                     let tn = dock_hover(4000 + i as i32, distance == 1);
                     let tf = dock_hover(6000 + i as i32, distance == 2);
@@ -2908,7 +2924,7 @@ unsafe fn paint(hwnd: HWND) {
                 (sc(1), 0.0, sc(12))
             };
             let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
-            let base_size = if dock() && visual_profile()!=VisualProfile::Performance { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
+            let base_size = if dock() && render_profile()!=VisualProfile::Performance { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
             let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
@@ -3008,8 +3024,8 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, old);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hwnd, 4, visual_profile().frame_ms(), None); // next animation frame
+    if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
+        SetTimer(hwnd, 4, render_profile().frame_ms(), None); // next animation frame
     } else {
         KillTimer(hwnd, 4);
     }
@@ -3950,7 +3966,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
         WM_TIMER if wp == 4 => {
-            InvalidateRect(hwnd, null(), 0);
+            if FULLSCREEN.load(Relaxed)||IsWindowVisible(hwnd)==0 {KillTimer(hwnd,4);}else{InvalidateRect(hwnd,null(),0);}
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
@@ -4548,6 +4564,13 @@ mod monitor_tests {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+    #[test]
+    fn fullscreen_override_is_temporary() {
+        for selected in [VisualProfile::Performance,VisualProfile::Balanced,VisualProfile::Aesthetic] {
+            assert_eq!(effective_profile(selected,true),VisualProfile::Performance);
+            assert_eq!(effective_profile(selected,false),selected);
+        }
+    }
     #[test]
     fn visual_profiles_default_and_cost_order() {
         let p=VisualProfile::Performance;let b=VisualProfile::Balanced;let a=VisualProfile::Aesthetic;

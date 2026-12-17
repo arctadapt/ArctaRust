@@ -105,6 +105,7 @@ pub(crate) unsafe fn update(main: HWND) {
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                InvalidateRect(w,null(),0);
             } else {
                 ShowWindow(w, SW_HIDE);
             }
@@ -114,7 +115,7 @@ pub(crate) unsafe fn update(main: HWND) {
 
 pub(crate) unsafe fn invalidate() {
     for (w, _) in bars() {
-        InvalidateRect(w, null(), 0);
+        if IsWindowVisible(w)!=0 {InvalidateRect(w,null(),0);}
     }
 }
 
