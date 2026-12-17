@@ -33,6 +33,13 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - Dependency audit uses pinned cargo-audit 0.23.0 on the workspace and separately built Rust Search lockfiles. The excluded chrome-rs project is not built by the current payload script. Audit findings, licenses, non-Rust payload provenance and dependency trust remain subject to review.
 - External payload overrides and upstream update entry points remain disabled. The inherited installer requires administrator privileges; registry changes, service/task ownership, IPC, path permissions and rollback must still receive independent review. Do not infer binary safety from source review or a clean advisory scan.
 
+## Batch 3B — recovery and session review
+
+- A failed full rollback now retains the registered recovery installer rather than running final updater/installer cleanup. A failed journal-file removal now returns an error rather than reporting successful cleanup.
+- The fallback shell lookup only considers the current Windows session and prefers the highest-priority recognized shell name. Failure to identify the installer's session stops detection.
+- Remaining release blockers: verify session identity and inherited SID handling (including alternate administrator credentials and multiple sessions), journal ACLs and reparse-point protection, distinction between absent registry/service entries and query errors, scheduled-task ownership and privilege, IPC permissions, and reliable retries after a partially removed plugin. The new changes do not prove those gates are satisfied.
+- Validate recovery and session behavior in an isolated Windows test environment, including interrupted uninstall, access-denied journal cleanup, and restart after partial rollback. Do not use the unverified installer on a personal or production machine.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
