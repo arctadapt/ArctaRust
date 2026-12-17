@@ -1,7 +1,7 @@
 //! Safety net for topbar: if the bar process is gone while the real taskbar is still hidden (crash, kill, bad boot),
 //! the user would have no taskbar at all. reshell is already running from the Run key, so it watches: first
 //! `topbar.exe --restore` (the taskbar is back at once), then it starts the bar again. A bar that keeps dying is given up
-//! after `MAX_RESTARTS` tries in a row, so a bar that crashes on start cannot loop forever; the taskbar then stays.
+//! after `MAX_RESTARTS` tries in a row. Restoration still runs after the retry budget is exhausted.
 use std::{os::windows::process::CommandExt, process::Command, thread, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
 
@@ -22,6 +22,8 @@ enum Act {
     Nothing,
     /// Bring the taskbar back, then start the bar again.
     Recover,
+    /// Restore the original taskbar without launching another bar.
+    RestoreOnly,
 }
 
 #[derive(Default)]
@@ -34,16 +36,20 @@ struct Guard {
 impl Guard {
     /// One look (every 5 s): what to do now.
     fn step(&mut self, bar_up: bool, broke: bool) -> Act {
-        self.stable = if bar_up { self.stable + 1 } else { 0 };
+        self.stable = if bar_up { self.stable.saturating_add(1).min(STABLE_CHECKS) } else { 0 };
         if self.stable >= STABLE_CHECKS {
             self.restarts = 0;
         }
-        self.strikes = if broke { self.strikes + 1 } else { 0 };
-        // two checks in a row (~10 s): a bar that is only just starting must not be "restored" under its feet
-        if self.strikes == 2 && self.restarts < MAX_RESTARTS {
-            self.restarts += 1;
+        self.strikes = if broke { self.strikes.saturating_add(1) } else { 0 };
+        // Two consecutive checks protect a bar that is still starting.
+        if self.strikes >= 2 {
             self.strikes = 0;
-            return Act::Recover;
+            if self.restarts < MAX_RESTARTS {
+                self.restarts += 1;
+                return Act::Recover;
+            }
+            // Never abandon restoration merely because restart is unsafe.
+            return Act::RestoreOnly;
         }
         Act::Nothing
     }
@@ -55,11 +61,15 @@ pub fn run() {
         thread::sleep(Duration::from_secs(5));
         let (bar, tray) = unsafe { (FindWindowW(wide("topbar").as_ptr(), std::ptr::null()), FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null())) };
         let broke = broken(!bar.is_null(), !tray.is_null(), !tray.is_null() && unsafe { IsWindowVisible(tray) } != 0);
-        if g.step(!bar.is_null(), broke) == Act::Recover {
-            if let Ok(exe) = std::env::current_exe() {
-                let topbar = exe.with_file_name("topbar.exe");
-                let _ = Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status();
-                let _ = Command::new(&topbar).creation_flags(0x0800_0000).spawn(); // detached: the bar outlives this call
+        let action=g.step(!bar.is_null(),broke);
+        if action==Act::Nothing{continue;}
+        if let Ok(exe)=std::env::current_exe(){
+            let topbar=exe.with_file_name("topbar.exe");
+            // Recheck: a new bar could have appeared since the last poll.
+            if !unsafe{FindWindowW(wide("topbar").as_ptr(),std::ptr::null())}.is_null(){continue;}
+            let restored=Command::new(&topbar).arg("--restore").creation_flags(0x0800_0000).status().is_ok_and(|status|status.success());
+            if restored && action==Act::Recover && unsafe{FindWindowW(wide("topbar").as_ptr(),std::ptr::null())}.is_null(){
+                let _=Command::new(&topbar).creation_flags(0x0800_0000).spawn();
             }
         }
     }
@@ -87,15 +97,27 @@ mod tests {
     fn a_bar_that_keeps_crashing_is_given_up() {
         let mut g = Guard::default();
         let mut recovered = 0;
+        let mut restored_only=0;
         for _ in 0..40 {
             // the bar starts, dies at once: broken again
-            if g.step(false, true) == Act::Recover {
-                recovered += 1;
+            match g.step(false,true){
+                Act::Recover=>recovered+=1,
+                Act::RestoreOnly=>restored_only+=1,
+                Act::Nothing=>{}
             }
         }
         assert_eq!(recovered, MAX_RESTARTS);
+        assert!(restored_only>0);
     }
 
+    #[test]
+    fn recovered_taskbar_stays_visible_after_restart_budget(){
+        let mut g=Guard::default();
+        for _ in 0..MAX_RESTARTS*2{g.step(false,true);}
+        assert_eq!(g.step(false,true),Act::Nothing);
+        assert_eq!(g.step(false,true),Act::RestoreOnly);
+        for _ in 0..20{assert_eq!(g.step(false,false),Act::Nothing);}
+    }
     #[test]
     fn a_stable_bar_gives_the_tries_back() {
         let mut g = Guard::default();

@@ -30,6 +30,7 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 ## Known open items
 
 - Physical Windows GPU compatibility, transparency and device-loss recovery.
+- Verify watchdog restoration after the restart budget is exhausted, and that failed uninstall restoration retains recovery files. These source changes are not a substitute for interactive recovery tests.
 - Live desktop refraction and real-window Genie deformation are not finalized.
 - The inherited installer and privileged shell integration require independent audit. The presence of signed-manifest code does not certify this fork.
 - A fork-specific release workflow and signed update policy have not been approved.
