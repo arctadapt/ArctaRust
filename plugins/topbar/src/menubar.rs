@@ -6,6 +6,7 @@ use super::*;
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+    static APP_NAME: RefCell<(HWND,u64,String)> = const { RefCell::new((null_mut(),0,String::new())) };
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -55,10 +56,19 @@ impl Zones {
 
 unsafe fn snapshot() -> Model {
     let fg = app_window();
-    let exe = if fg.is_null() { String::new() } else { exe_of(fg) };
-    let app = std::path::Path::new(&exe).file_stem()
-        .map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Desktop".into());
+    let now=now_ms();
+    // Avoid opening the foreground process on each status repaint. Refresh
+    // periodically to cover HWND reuse and retry failed process queries.
+    let app=APP_NAME.with_borrow_mut(|cached| {
+        if cached.0!=fg || cached.2.is_empty() || now.saturating_sub(cached.1)>=2000 {
+            let exe=if fg.is_null(){String::new()}else{exe_of(fg)};
+            let name=std::path::Path::new(&exe).file_stem()
+                .map(|s|s.to_string_lossy().into_owned()).filter(|s|!s.is_empty())
+                .unwrap_or_else(||"Desktop".into());
+            *cached=(fg,now,name);
+        }
+        cached.2.clone()
+    });
     let (level, muted) = VOL.get();
     let wifi = WIFI.get();
     let (battery, _) = BAT.get();
@@ -129,6 +139,7 @@ pub(super) unsafe fn release() {
     let w = WINDOW.replace(null_mut());
     if !w.is_null() { DestroyWindow(w); }
     MODEL.with_borrow_mut(|model| *model = None);
+    APP_NAME.set((null_mut(),0,String::new()));
 }
 
 fn island_bounds(z: Zones, unit: i32) -> Option<(i32, i32)> {

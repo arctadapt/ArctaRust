@@ -158,7 +158,7 @@ thread_local! {
     static APP_HITS: RefCell<Vec<(RECT,usize)>> = const { RefCell::new(Vec::new()) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
-    static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
+    static ICONS: RefCell<HashMap<(Vec<u16>,i32),(HICON,u64)>> = RefCell::new(HashMap::new()); // owned icon, last use; keyed by pixel size
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
@@ -214,7 +214,12 @@ fn weekday_initials() -> [&'static str; 7] {
 // ---------- data ----------
 
 /// Background: collects the Start menu shortcuts once.
+static CATALOG_BUSY: AtomicBool=AtomicBool::new(false);
 pub fn load_apps() {
+    if CATALOG_BUSY.swap(true,Relaxed) {return;}
+    struct Reset;
+    impl Drop for Reset {fn drop(&mut self){CATALOG_BUSY.store(false,Relaxed);}}
+    let _reset=Reset;
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -509,6 +514,26 @@ fn displayed_app(i: usize) -> Option<(String,Vec<u16>)> {
     let current = QUERY.with_borrow(|q| DISPLAY_QUERY.with_borrow(|d| d == q));
     if !current { return None; }
     DISPLAYED.with_borrow(|v| v.get(i).cloned())
+}
+
+const ICON_CACHE_LIMIT:usize=192;
+unsafe fn app_icon(path:&[u16],px:i32)->HICON {
+    if wstr(path).starts_with(GROUP) {return null_mut();}
+    let px=px.max(1);
+    let key=(path.to_vec(),px);
+    let now=now_ms();
+    ICONS.with_borrow_mut(|icons| {
+        if let Some((icon,used))=icons.get_mut(&key) {*used=now;return *icon;}
+        if icons.len()>=ICON_CACHE_LIMIT {
+            if let Some(old)=icons.iter().min_by_key(|(_,(_,used))|*used).map(|(k,_)|k.clone()) {
+                if let Some((icon,_))=icons.remove(&old) {if !icon.is_null(){DestroyIcon(icon);}}
+            }
+        }
+        let mut icon=item_icon(&resolve_cmd(&wstr(path)),px);
+        if icon.is_null(){let target=lnk_target(path);icon=lnk_icon(path,&target);}
+        icons.insert(key,(icon,now));
+        icon
+    })
 }
 
 fn visible_offset(offset:usize,count:usize,capacity:usize)->usize {
@@ -2199,10 +2224,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             if sel || pulse>0.0 { fill(dc,*rc,mix(base,pal().accent,0.45*pulse),sc(14)); }
                             g(*a,*rc,base,mix(base,pal().text,0.09),sc(14));
                             let cx=(rc.left+rc.right)/2;
-                            let icon=ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| {
-                                let target=lnk_target(&app.1); lnk_icon(&app.1,&target)
-                            }));
                             let sz=sc(44).min((rc.right-rc.left-sc(12)).max(1));
+                            let icon=app_icon(&app.1,sz);
                             let iy=rc.top+sc(10);
                             if wstr(&app.1).starts_with(GROUP) || icon.is_null() {
                                 SelectObject(dc,f_title);
@@ -2223,12 +2246,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        });
+                        let ic=app_icon(&app.1,icon_px());
                         let id = wstr(&app.1);
                         let folder = id.strip_prefix(GROUP);
                         if folder.is_some() {
