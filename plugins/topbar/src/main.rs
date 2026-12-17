@@ -1867,7 +1867,12 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
 }
 
 /// The buttons that share the row with Start and the apps, without the hidden ones (#277).
+// Only suppress duplicate controls if the separate menu bar actually exists.
+fn split_dock() -> bool { dock() && menubar::active() }
+fn gear_visible() -> bool { opt(Opt::NoGear) == 0 && !split_dock() }
+
 fn lead_keys() -> &'static [i32] {
+    if split_dock() { return &[]; }
     if opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0 && !vert() {
         // the wide search field takes four slots (#228)
         return if opt(Opt::NoTaskView) == 0 { &[SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW] } else { &[SEARCH; 4] };
@@ -1897,7 +1902,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
 unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
     SelectObject(dc, f_glyph);
     let all = [
-        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
+        (GEAR, gear_visible().then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
         (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
         (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
     ];
@@ -2015,9 +2020,49 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
+// Fit the application group into the actual free interval, rather than
+// reserving the entire tray width on both sides of the floating Dock.
+fn dock_row_geometry(right:i32,pad:i32,gear:i32,count:i32,gap:i32,max_bw:i32,corner:bool,align_left:bool)->(i32,i32,i32){
+    let n=count.max(1);
+    let available=(right-pad-gear).max(0);
+    // On crowded rows reduce spacing before shrinking the hit targets.
+    let gap=gap.max(0).min((available-n*16).max(0)/n.max(2));
+    let bw=((available-gap*(n-1))/n).clamp(1,max_bw.max(1));
+    let left=pad+gear+if corner{bw+gap}else{0};
+    let group=n-i32::from(corner);
+    let span=if group>0{group*bw+(group-1)*gap}else{0};
+    let end=(right-span).max(left);
+    let x=if align_left{left}else{left+(end-left)/2};
+    (bw,gap,x)
+}
+
+#[cfg(test)]
+mod live_dock_layout_tests{
+    use super::dock_row_geometry;
+    #[test]
+    fn dock_row_centers_and_fits_available_space(){
+        let (bw,gap,x)=dock_row_geometry(700,12,0,6,8,62,false,false);
+        assert_eq!((bw,gap),(62,8));
+        assert!(x>=12);
+        assert!(((x-12)-(700-(x+6*bw+5*gap))).abs()<=1);
+        let (bw,gap,x)=dock_row_geometry(300,12,42,8,8,62,true,false);
+        assert!(x>=12+42+bw+gap);
+        assert!(x+7*bw+6*gap<=300);
+    }
+    #[test]
+    fn dock_row_handles_crowding_and_left_alignment(){
+        let (bw,gap,x)=dock_row_geometry(180,12,0,10,8,62,false,true);
+        assert_eq!(x,12);
+        assert!(bw>=1&&gap>=0);
+        assert!(x+10*bw+9*gap<=180);
+        let (bw,gap,_)=dock_row_geometry(0,12,42,1,8,62,false,false);
+        assert_eq!((bw,gap),(1,0));
+    }
+}
+
 fn layout(w: i32) -> Layout {
     let gap = sc(if dock() { 8 } else { 4 });
-    let compact = dock() && menubar::active();
+    let compact = split_dock();
     let clock = (w - sc(6) - if compact { 0 } else { clock_w() }, w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
     let sys = (power.0 - sc(4) - if compact { sc(SYS_LANG) } else { sys_w() }, power.0 - sc(4));
@@ -2028,7 +2073,16 @@ fn layout(w: i32) -> Layout {
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc((if dock() { 62 } else { 44 }) + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
+    if dock() {
+        let pad=sc(12);
+        let gear_reserve=if gear_visible(){sc(GEAR_X.1+6)}else{0};
+        let max_bw=sc(62+[-6,0,8][i18n::style::bar_size() as usize%3]);
+        let (bw,gap,x0)=dock_row_geometry(apps.0-sc(12),pad,gear_reserve,total_n,gap,max_bw,sl,i18n::style::align_left());
+        let gear_x=pad+if sl{bw+gap}else{0};
+        let start_x=if sl{pad}else{x0+if opt(Opt::StartFirst)!=0{0}else{lead*(bw+gap)}};
+        return Layout{lead,gear_x,start_x,x0,bw,gap,power,apps,sys,wid,clock};
+    }
+    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
@@ -2050,7 +2104,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
-    let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
+    let (sl, gear) = (i18n::style::start_left(), gear_visible());
     if sl {
         if x < l.start_x + l.bw {
             return 0; // Start reaches all the way to the screen corner
