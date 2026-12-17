@@ -264,7 +264,7 @@ fn preview_curve(values:&[f32], divisor:f32)->Vec<f32> {
 }
 
 // Bound diagnostic allocation to 16 MiB; reject overflow before Win32 calls.
-fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
+pub(super) fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
     if width==0 || height==0 || width>4096 || height>4096 {return None;}
     let pitch=width.checked_mul(4)?;
     let len=(pitch as usize).checked_mul(height as usize)?;
@@ -275,24 +275,12 @@ fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
 fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     use std::ptr::null_mut;
-    let (_,len)=frame_layout(width,height)?;
+    frame_layout(width,height)?;
     unsafe {
-        let dc=CreateCompatibleDC(null_mut());
-        if dc.is_null(){return None;}
-        let info=BITMAPINFO {bmiHeader:BITMAPINFOHEADER {
-            biSize:std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth:width as i32,biHeight:-(height as i32),biPlanes:1,biBitCount:32,
-            biCompression:BI_RGB,..std::mem::zeroed()
-        },bmiColors:[std::mem::zeroed()]};
-        let mut bits=std::ptr::null_mut();
-        let bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
-        if bmp.is_null() || bits.is_null(){
-            if !bmp.is_null(){DeleteObject(bmp);}
-            DeleteDC(dc);return None;
-        }
-        std::ptr::write_bytes(bits.cast::<u8>(),0,len);
-        let old=SelectObject(dc,bmp);
-        if old.is_null() || old as isize == -1 {DeleteObject(bmp);DeleteDC(dc);return None;}
+        // Exercise the same RAII buffer as the live Dock without reading any
+        // external window, enumerating applications or changing shell state.
+        let mut frame=super::FrameBuffer::new(null_mut(),width as i32,height as i32,true)?;
+        let dc=frame.dc;
         // The complete frame is initialized; the color channels are all
         // opaque when uploaded (alpha ignored by Direct2D).
         let paint=|r:RECT,c:u32|->bool{
@@ -308,12 +296,8 @@ fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
             ok &= paint(RECT {left:l,top:t,right:r,bottom:b},[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i]);
             ok &= paint(RECT {left:l+5,top:t+5,right:r-5,bottom:t+9},0xffffff);
         }
-        let flushed=GdiFlush()!=0;
-        let result=if ok && flushed {Some(std::slice::from_raw_parts(bits.cast::<u8>(),len).to_vec())}else{None};
-        SelectObject(dc,old);
-        DeleteObject(bmp);
-        DeleteDC(dc);
-        result
+        if !ok{return None;}
+        frame.bgrx().map(|pixels|pixels.to_vec())
     }
 }
 

@@ -2767,13 +2767,40 @@ struct FrameBuffer {
     original:HGDIOBJ,
     width:i32,
     height:i32,
+    prefer_dib:bool,
+    pixels:*mut u8,
+    pixel_len:usize,
 }
 impl FrameBuffer {
-    unsafe fn new(wdc:HDC,width:i32,height:i32)->Option<Self>{
-        if !frame_size_ok(width,height) || wdc.is_null(){return None;}
+    unsafe fn new(wdc:HDC,width:i32,height:i32,prefer_dib:bool)->Option<Self>{
+        if !frame_size_ok(width,height){return None;}
         let dc=CreateCompatibleDC(wdc);
         if dc.is_null(){return None;}
-        let bitmap=CreateCompatibleBitmap(wdc,width,height);
+        let mut pixels=std::ptr::null_mut::<u8>();
+        let mut pixel_len=0;
+        let mut bitmap:HBITMAP=null_mut();
+        // Shared top-down BGRX layout for the Dock and isolated GPU bridge.
+        // Cap directly accessible pixels to 16 MiB, otherwise keep the DDB path.
+        if prefer_dib {
+            if let Some((_,len))=gpu_surface::frame_layout(width as u32,height as u32) {
+                let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{
+                    biSize:size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth:width,biHeight:-height,biPlanes:1,biBitCount:32,
+                    biCompression:BI_RGB,..zeroed()
+                },bmiColors:[zeroed()]};
+                let mut bits=std::ptr::null_mut();
+                bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
+                if !bitmap.is_null() && !bits.is_null(){
+                    pixels=bits.cast();
+                    pixel_len=len;
+                    std::ptr::write_bytes(pixels,0,len);
+                }else{
+                    if !bitmap.is_null(){DeleteObject(bitmap);}
+                    bitmap=null_mut();
+                }
+            }
+        }
+        if bitmap.is_null(){bitmap=CreateCompatibleBitmap(wdc,width,height);}
         if bitmap.is_null(){DeleteDC(dc);return None;}
         let original=SelectObject(dc,bitmap);
         if original.is_null() || original as isize == -1 {
@@ -2781,10 +2808,16 @@ impl FrameBuffer {
             DeleteDC(dc);
             return None;
         }
-        Some(Self{dc,bitmap,original,width,height})
+        Some(Self{dc,bitmap,original,width,height,prefer_dib,pixels,pixel_len})
     }
-    fn matches(&self,width:i32,height:i32)->bool{
-        self.width==width && self.height==height
+    fn matches(&self,width:i32,height:i32,prefer_dib:bool)->bool{
+        self.width==width && self.height==height && self.prefer_dib==prefer_dib
+    }
+    /// Borrow only our own initialized DIB pixels after flushing GDI.
+    /// The mutable borrow prevents safe concurrent drawing through this buffer.
+    unsafe fn bgrx(&mut self)->Option<&[u8]>{
+        if self.pixels.is_null() || self.pixel_len==0 || GdiFlush()==0 {return None;}
+        Some(std::slice::from_raw_parts(self.pixels,self.pixel_len))
     }
 }
 impl Drop for FrameBuffer {
@@ -2799,12 +2832,12 @@ impl Drop for FrameBuffer {
 fn frame_size_ok(width:i32,height:i32)->bool{
     width>0 && height>0 && (width as u64)*(height as u64)<=16*1024*1024
 }
-unsafe fn take_frame(wdc:HDC,width:i32,height:i32)->Option<FrameBuffer>{
+unsafe fn take_frame(wdc:HDC,width:i32,height:i32,prefer_dib:bool)->Option<FrameBuffer>{
     // No RefCell borrow across drawing or Win32 calls.
     let old=FRAME.take();
-    if old.as_ref().is_some_and(|b|b.matches(width,height)){return old;}
+    if old.as_ref().is_some_and(|b|b.matches(width,height,prefer_dib)){return old;}
     drop(old);
-    FrameBuffer::new(wdc,width,height)
+    FrameBuffer::new(wdc,width,height,prefer_dib)
 }
 fn release_frame(){drop(FRAME.take());}
 
@@ -2939,7 +2972,7 @@ unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd,&ps);
         return;
     }
-    let frame=take_frame(wdc,cr.right,h);
+    let frame=take_frame(wdc,cr.right,h,dock());
     // A failed allocation falls back to direct GDI paint, never a null DC.
     let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     let background=bg_layer(wdc,cr);
@@ -4694,18 +4727,36 @@ mod frame_buffer_tests {
         assert!(!frame_size_ok(i32::MAX,i32::MAX));
     }
     #[test]
+    fn owned_dib_pixels_are_top_down_and_bgrx() {
+        unsafe {
+            let mut frame=FrameBuffer::new(null_mut(),8,4,true).expect("private DIB");
+            let dc=frame.dc;
+            let top=CreateSolidBrush(0x00332211);
+            let bottom=CreateSolidBrush(0x00665544);
+            assert!(!top.is_null()&&!bottom.is_null());
+            assert_ne!(FillRect(dc,&RECT{left:0,top:0,right:8,bottom:2},top),0);
+            assert_ne!(FillRect(dc,&RECT{left:0,top:2,right:8,bottom:4},bottom),0);
+            DeleteObject(top);
+            DeleteObject(bottom);
+            let pixels=frame.bgrx().expect("direct pixels");
+            assert_eq!(pixels.len(),128);
+            assert_eq!(&pixels[..3],&[0x33,0x22,0x11]);
+            assert_eq!(&pixels[96..99],&[0x66,0x55,0x44]);
+        }
+    }
+    #[test]
     fn same_size_reuses_buffer_and_resize_replaces_dimensions() {
         unsafe {
             let screen=GetDC(null_mut());
             assert!(!screen.is_null());
-            let a=take_frame(screen,64,32).expect("compatible buffer");
+            let a=take_frame(screen,64,32,true).expect("compatible buffer");
             let bitmap=a.bitmap;
             FRAME.set(Some(a));
-            let b=take_frame(screen,64,32).unwrap();
+            let b=take_frame(screen,64,32,true).unwrap();
             assert_eq!(b.bitmap,bitmap);
             FRAME.set(Some(b));
-            let c=take_frame(screen,128,32).unwrap();
-            assert!(c.matches(128,32));
+            let c=take_frame(screen,128,32,true).unwrap();
+            assert!(c.matches(128,32,true));
             drop(c);
             release_frame();
             ReleaseDC(null_mut(),screen);
