@@ -1138,16 +1138,21 @@ unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
     if hw == g {
-        let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
-        let q = t * t;
+        let duration = if dock() { 100.0 } else { 150.0 };
+        let t = (now.saturating_sub(gt0) as f32 / duration).min(1.0);
+        // MIT WacOS panel-out exponential curve (see attribution in main.rs).
+        let q = if dock() { if t >= 1.0 { 1.0 } else { 1.0 - 2.0_f32.powf(-10.0 * t) } } else { t * t };
         SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
         SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-        let p = 1.0 - (1.0 - t).powi(3);
+        let age = now.saturating_sub(T0.get()) as f32;
+        let quick = FLY.get() == Some(Kind::Quick);
+        let duration = if dock() { if quick { 250.0 } else { 80.0 } } else { 220.0 };
+        let t = (age / duration).min(1.0);
+        let p = if dock() { if quick { visual_bezier(t, 0.0, 0.0, 0.58, 1.0) } else { glass_panel_progress(age) } } else { 1.0 - (1.0 - t).powi(3) };
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
         SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1544,6 +1549,15 @@ unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
 unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
     let light = style().light();
+    if dock() {
+        // Port of WacOS MIT clear tile material, preblended onto our existing GDI surface.
+        let bg = pal().bg;
+        let dark = (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384;
+        let tile = mix(base, rgb(255, 255, 255), if dark { 0.10 } else { 0.42 });
+        fill(dc, rc, glass_rim_color(base, 0.5, true), rad);
+        fill(dc, inset(rc, 1), tile, (rad - 2).max(0));
+        return;
+    }
     if light {
         fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
     }
@@ -1563,7 +1577,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
-    fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
+    let panel_edge = if dock() { glass_rim_color(pal().bg, 0.5, true) } else if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) };
+    fill(dc, cr, panel_edge, sc(16));
     fill(dc, inset(cr, 1), pal().bg, sc(16));
     winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
