@@ -36,6 +36,7 @@ mod thumbs;
 mod wmi;
 mod visual;
 mod genie;
+mod genie_overlay;
 mod compositor;
 mod gpu_surface;
 mod refraction;
@@ -2537,11 +2538,35 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
+/// Native minimization remains authoritative. The visual proxy owns only
+/// its own temporary window; it cannot delay or change a foreign window's state.
+unsafe fn minimize(w:HWND){
+    genie_overlay::stop();
+    let bar=BAR.load(Relaxed) as HWND;
+    let plan=if dock() && visual_profile()==VisualProfile::Aesthetic && animate_ui()
+        && !bar.is_null() && IsWindowVisible(bar)!=0 && GetForegroundWindow()==w
+        && MonitorFromWindow(w,MONITOR_DEFAULTTONULL)==MonitorFromWindow(bar,MONITOR_DEFAULTTONULL)
+        && IsIconic(w)==0 {
+        let mut src:RECT=zeroed();
+        let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
+        if GetWindowRect(w,&mut src)!=0 {
+            min_rect(&mut target,bar);
+            genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
+        }else{None}
+    }else{None};
+    note_minimize(w);
+    ShowWindow(w,SW_MINIMIZE);
+    if IsIconic(w)!=0 {
+        if let Some(plan)=plan{genie_overlay::start(plan);}
+    }
+}
+
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
 /// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
+    genie_overlay::stop();
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
     let mut wp: WINDOWPLACEMENT = zeroed();
@@ -3943,8 +3968,7 @@ unsafe fn win_num(n: usize) {
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
-        note_minimize(w);
-        ShowWindow(w, SW_MINIMIZE);
+        minimize(w);
     } else {
         bring(w);
     }
@@ -4072,8 +4096,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
-                        note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        minimize(fg);
                     } else {
                         bring(w);
                     }
@@ -4358,12 +4381,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => {release_frame();place(hwnd);}
-        WM_SETTINGCHANGE if wp==0x1043 => {refresh_motion_preference();InvalidateRect(hwnd,null(),0);}
+        WM_DISPLAYCHANGE => {genie_overlay::stop();release_frame();place(hwnd);}
+        WM_SETTINGCHANGE if wp==0x1043 => {refresh_motion_preference();if !animate_ui(){genie_overlay::stop();}InvalidateRect(hwnd,null(),0);}
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
+            genie_overlay::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
