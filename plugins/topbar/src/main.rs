@@ -35,6 +35,7 @@ mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
 mod visual;
+mod menubar;
 use visual::{dock_ease, visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
@@ -929,7 +930,10 @@ unsafe fn place(hwnd: HWND) {
     // No explorer (rs-shell / rust-explorer): nobody handles appbars, so set the work area ourselves. Without it maximized
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
-    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    let mut work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    // The optional upper strip shares this process and the existing work-area recovery.
+    let menu_height = menubar::sync(hwnd, cx, cy);
+    if menu_height > 0 { work.top = work.top.max(menu_height); }
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
@@ -2248,6 +2252,7 @@ unsafe fn tray_in_use() -> bool {
 unsafe fn fs_update(hwnd: HWND) {
     second::update(hwnd);
     let fs = fs_settled(fullscreen_now(hwnd));
+    menubar::visibility(fs);
     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
     // edges all the time); Win opens Start, which brings the bar with it
     let mut pt = POINT { x: 0, y: 0 };
@@ -2480,6 +2485,7 @@ thread_local! {
 
 /// Repaints (GDI+, the costly part) only when something shown changed; `tick`: every 10th tick anyway as a safety net.
 unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+    menubar::refresh();
     let (last, quiet) = SIG.get();
     let s = view_sig();
     if s != last || (tick && quiet >= 10) {
@@ -4017,6 +4023,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
             SHAppBarMessage(ABM_REMOVE, &mut ab);
+            menubar::release();
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
             show_taskbar(OLD_STATE.get());

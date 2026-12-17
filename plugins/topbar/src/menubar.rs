@@ -1,0 +1,205 @@
+//! Primary-monitor menu strip, enabled only in floating Dock mode.
+//! Runs on the existing topbar UI thread and uses its event/status refresh.
+//! This is a first-stage shell surface, not an application menu interceptor.
+use super::*;
+
+thread_local! {
+    static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Model {
+    app: String,
+    status: String,
+    time: String,
+    palette: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action { Apps, Search, Settings, Controls, Calendar }
+
+#[derive(Clone, Copy)]
+struct Zones {
+    apps: (i32, i32),
+    search: (i32, i32),
+    settings: (i32, i32),
+    app: (i32, i32),
+    controls: (i32, i32),
+    calendar: (i32, i32),
+}
+
+fn zones(width: i32, unit: i32) -> Zones {
+    // Shrink evenly at small resolutions, never overlap hit targets.
+    let u = unit.max(1).min((width / 9).max(1));
+    let right = width.max(0);
+    let calendar = ((right - 3 * u).max(0), right);
+    let controls = ((calendar.0 - 3 * u).max(0), calendar.0);
+    let apps = (0, u.min(controls.0));
+    let search = (apps.1, (apps.1 + u).min(controls.0));
+    let settings = (search.1, (search.1 + u).min(controls.0));
+    Zones { apps, search, settings, app: (settings.1, controls.0), controls, calendar }
+}
+
+impl Zones {
+    fn hit(self, x: i32) -> Option<Action> {
+        [(self.apps, Action::Apps), (self.search, Action::Search),
+         (self.settings, Action::Settings), (self.controls, Action::Controls),
+         (self.calendar, Action::Calendar)]
+            .into_iter().find(|((a, b), _)| x >= *a && x < *b).map(|(_, action)| action)
+    }
+}
+
+unsafe fn snapshot() -> Model {
+    let fg = app_window();
+    let exe = if fg.is_null() { String::new() } else { exe_of(fg) };
+    let app = std::path::Path::new(&exe).file_stem()
+        .map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Desktop".into());
+    let (level, muted) = VOL.get();
+    let wifi = WIFI.get();
+    let (battery, _) = BAT.get();
+    let mut parts = Vec::with_capacity(3);
+    if wifi >= 0 { parts.push(format!("Wi-Fi {wifi}%")); }
+    if muted { parts.push("Muted".into()); }
+    else if level >= 0 { parts.push(format!("Vol {level}%")); }
+    if battery >= 0 { parts.push(format!("Bat {battery}%")); }
+    let (time, date) = clock_texts();
+    let p = pal();
+    Model { app, status: if parts.is_empty() { "Controls".into() } else { parts.join("  ·  ") },
+        time: format!("{date}  {time}"), palette: [p.bg, p.text, p.line] }
+}
+
+/// Returns the reserved height only if the upper window actually exists.
+pub(super) unsafe fn sync(bar: HWND, width: i32, height: i32) -> i32 {
+    if !dock() || width < 240 || height < sc(120) {
+        release();
+        return 0;
+    }
+    let mut w = WINDOW.get();
+    let h = sc(28).max(1);
+    if w.is_null() {
+        let class = wide("ArctaRustMenuBar");
+        let hi = GetModuleHandleW(null());
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() });
+        w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            class.as_ptr(), null(), WS_POPUP, 0, 0, width, h,
+            null_mut(), null_mut(), hi, null());
+        if w.is_null() { return 0; }
+        WINDOW.set(w);
+    }
+    SetWindowPos(w, null_mut(), 0, 0, width, h, SWP_NOACTIVATE | SWP_NOZORDER);
+    visibility(FULLSCREEN.load(Relaxed) || fullscreen_now(bar));
+    refresh();
+    InvalidateRect(w, null(), 0); // geometry / DPI / theme changes
+    h
+}
+
+pub(super) unsafe fn visibility(fullscreen: bool) {
+    let w = WINDOW.get();
+    if w.is_null() { return; }
+    let visible = IsWindowVisible(w) != 0;
+    if fullscreen && visible {
+        ShowWindow(w, SW_HIDE);
+    } else if !fullscreen && !visible {
+        ShowWindow(w, SW_SHOWNOACTIVATE);
+        refresh();
+    }
+}
+
+pub(super) unsafe fn refresh() {
+    let w = WINDOW.get();
+    if w.is_null() || IsWindowVisible(w) == 0 { return; }
+    let new = snapshot();
+    let changed = MODEL.with_borrow_mut(|model| {
+        if model.as_ref() == Some(&new) { false } else { *model = Some(new); true }
+    });
+    if changed { InvalidateRect(w, null(), 0); }
+}
+
+pub(super) unsafe fn release() {
+    let w = WINDOW.replace(null_mut());
+    if !w.is_null() { DestroyWindow(w); }
+    MODEL.with_borrow_mut(|model| *model = None);
+}
+
+unsafe fn paint_strip(hwnd: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let model = MODEL.with_borrow(|model| model.clone()).unwrap_or_else(|| snapshot());
+    let [bg, fg, line] = model.palette;
+    fill(dc, rc, bg, 0);
+    fill(dc, RECT { top: rc.bottom - 1, ..rc }, line, 0);
+    let face = wide(ui_face());
+    let font = CreateFontW(-sc(12).max(1), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let z = zones(rc.right, sc(68));
+    let label = |s: &str, bounds: (i32, i32), flags: u32| {
+        if bounds.1 - bounds.0 > 2 * sc(4) {
+            text(dc, s, RECT { left: bounds.0 + sc(4), right: bounds.1 - sc(4), top: 0, bottom: rc.bottom - 1 }, fg, flags);
+        }
+    };
+    label("Apps", z.apps, DT_CENTER);
+    label("Search", z.search, DT_CENTER);
+    label("Settings", z.settings, DT_CENTER);
+    label(&model.app, z.app, DT_LEFT);
+    label(&model.status, z.controls, DT_RIGHT);
+    label(&model.time, z.calendar, DT_RIGHT);
+    SelectObject(dc, old);
+    DeleteObject(font);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => { paint_strip(hwnd); 0 }
+        WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_LBUTTONUP => {
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let x = (lp & 0xffff) as i16 as i32;
+            match zones(rc.right, sc(68)).hit(x) {
+                Some(Action::Apps) => fly::toggle_click(fly::Kind::Start),
+                Some(Action::Search) => click(SEARCH, true, false),
+                Some(Action::Settings) => bar_settings(),
+                Some(Action::Controls) => fly::toggle_click(fly::Kind::Quick),
+                Some(Action::Calendar) => fly::toggle_click(fly::Kind::Cal),
+                None => {}
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zones_are_disjoint_even_on_narrow_screens() {
+        for width in [0, 1, 240, 640, 1920, 3840] {
+            let z = zones(width, 68);
+            let all = [z.apps, z.search, z.settings, z.app, z.controls, z.calendar];
+            assert_eq!(all[0].0, 0);
+            assert_eq!(all[5].1, width);
+            assert!(all.iter().all(|&(a,b)| a <= b));
+            assert!(all.windows(2).all(|p| p[0].1 == p[1].0));
+        }
+    }
+    #[test]
+    fn clicks_match_visible_zones() {
+        let z = zones(1920, 68);
+        assert_eq!(z.hit(0), Some(Action::Apps));
+        assert_eq!(z.hit(68), Some(Action::Search));
+        assert_eq!(z.hit(136), Some(Action::Settings));
+        assert_eq!(z.hit(400), None);
+        assert_eq!(z.hit(z.controls.0), Some(Action::Controls));
+        assert_eq!(z.hit(1919), Some(Action::Calendar));
+        assert_eq!(z.hit(1920), None);
+    }
+}
