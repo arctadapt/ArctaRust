@@ -1,0 +1,37 @@
+# ArctaRust next-gen UI — release readiness
+
+**Status: NOT approved for distribution.** This branch is a development candidate. A successful Windows build or unit test run is not a security assessment, hardware compatibility test, or release approval.
+
+## Scope and current decisions
+
+- Native Rust/Win32 GDI remains the default Dock renderer. The optional live GPU presenter is experimental; it is restricted to an explicitly selected opaque horizontal Dock and is intended to recover to GDI on errors. Runtime recovery is not yet verified.
+- The native glass material and desktop-independent refraction reference are separate from live desktop refraction. GPU displacement and full-window Genie deformation are not production-qualified.
+- Keep the existing shell restoration and security-patch behavior. Do not run an unverified installer on a personal or production machine.
+- Do not use the inherited upstream release helper to publish ArctaRust. The fork must have its own release identity, destination, version policy and update trust configuration. The upstream automatic update entry points are disabled in the current security patch; this is not a substitute for a secure, maintained fork-specific update path.
+- No antivirus scan, code signing verification, dependency advisory review or interactive Windows hardware validation is implied by the GitHub Actions QA workflow.
+
+## Release gates (all required for production)
+
+| Gate | Evidence |
+| --- | --- |
+| Build and unit tests | Successful Windows QA run for the exact candidate commit; workspace and rust-search tests, artifact digest and executable SHA-256 |
+| Source review | Independent review of the candidate diff, inherited privileged installer behavior, input hooks, IPC/message validation, update trust, dependency licenses and known vulnerabilities |
+| Artifact review | Independent security scan and verification of the exact candidate binary and archive; investigate all alerts before distribution |
+| Windows recovery | Controlled disposable Windows 10/11 environment: normal exit, crash recovery, uninstall, Explorer restart, failed initialization, GPU failure, taskbar/work area restoration |
+| UI regression | Dock, settings, menu bar, search, Finder, Control Center, Mission Control; keyboard and mouse, DPI, resizing, multiple monitors, fullscreen, light/dark and reduced motion |
+| Performance | Equal-duration idle and interactive samples for Performance/Balanced/Aesthetic; compare RAM/private bytes, CPU and handle growth. Physical GPU testing must include GPU usage and frame timing separately. |
+| Release identity | Explicit fork destination and reviewed signed release/update policy; no inherited upstream publishing or trust assumptions |
+| Approval | Review and approval of the exact commit and artifact before publishing |
+
+## Verification notes
+
+The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, uses locked dependencies for the build and tests, records digests, and retains artifacts only for review. Digests establish byte identity, not authenticity or safety. Hardware smoke tests marked ignored are not executed by the normal unit-test job. The passive sampler in scripts/bench-shell.ps1 does not measure GPU utilization, frame rate, or presentation latency.
+
+## Known open items
+
+- Physical Windows GPU compatibility, transparency and device-loss recovery.
+- Live desktop refraction and real-window Genie deformation are not finalized.
+- The inherited installer and privileged shell integration require independent audit. The presence of signed-manifest code does not certify this fork.
+- A fork-specific release workflow and signed update policy have not been approved.
+
+Do not mark any gate complete without recorded evidence for the exact candidate revision. No release or default branch promotion is performed by this document.
