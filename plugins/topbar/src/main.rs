@@ -2225,6 +2225,7 @@ unsafe fn bar_step(hwnd: HWND) {
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
             KillTimer(hwnd,4); // no paint animation for an invisible bar
+            release_frame();
         }
     }
 }
@@ -2753,7 +2754,57 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 thread_local! {
     static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
     static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static FRAME: RefCell<Option<FrameBuffer>> = const { RefCell::new(None) };
 }
+
+/// One compatible drawing buffer for the primary Dock. Keep the original
+/// selected bitmap so that cleanup always deselects the owned bitmap first.
+struct FrameBuffer {
+    dc:HDC,
+    bitmap:HBITMAP,
+    original:HGDIOBJ,
+    width:i32,
+    height:i32,
+}
+impl FrameBuffer {
+    unsafe fn new(wdc:HDC,width:i32,height:i32)->Option<Self>{
+        if !frame_size_ok(width,height) || wdc.is_null(){return None;}
+        let dc=CreateCompatibleDC(wdc);
+        if dc.is_null(){return None;}
+        let bitmap=CreateCompatibleBitmap(wdc,width,height);
+        if bitmap.is_null(){DeleteDC(dc);return None;}
+        let original=SelectObject(dc,bitmap);
+        if original.is_null() || original as isize == -1 {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self{dc,bitmap,original,width,height})
+    }
+    fn matches(&self,width:i32,height:i32)->bool{
+        self.width==width && self.height==height
+    }
+}
+impl Drop for FrameBuffer {
+    fn drop(&mut self){
+        unsafe{
+            SelectObject(self.dc,self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+fn frame_size_ok(width:i32,height:i32)->bool{
+    width>0 && height>0 && (width as u64)*(height as u64)<=16*1024*1024
+}
+unsafe fn take_frame(wdc:HDC,width:i32,height:i32)->Option<FrameBuffer>{
+    // No RefCell borrow across drawing or Win32 calls.
+    let old=FRAME.take();
+    if old.as_ref().is_some_and(|b|b.matches(width,height)){return old;}
+    drop(old);
+    FrameBuffer::new(wdc,width,height)
+}
+fn release_frame(){drop(FRAME.take());}
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
@@ -2768,18 +2819,27 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let p = pal();
     let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), opt(Opt::VisualProfile)));
     let (mut dc, mut bmp, k) = BG.get();
-    if k == key && !dc.is_null() {
+    if k == key && !dc.is_null() && !bmp.is_null() {
         return dc;
     }
-    if dc.is_null() {
+    if !frame_size_ok(cr.right,h){return null_mut();}
+    let fresh=dc.is_null();
+    if fresh {
         dc = CreateCompatibleDC(wdc);
+        if dc.is_null(){return null_mut();}
     }
-    // Select the new bitmap first: deleting a bitmap still selected into a DC fails.
+    // Select the new bitmap first: deleting a selected bitmap fails.
     let replacement = CreateCompatibleBitmap(wdc, cr.right, h);
     if replacement.is_null() {
-        return dc;
+        if fresh {DeleteDC(dc);}
+        return null_mut();
     }
-    SelectObject(dc, replacement);
+    let prev=SelectObject(dc,replacement);
+    if prev.is_null() || prev as isize == -1 {
+        DeleteObject(replacement);
+        if fresh {DeleteDC(dc);}
+        return null_mut();
+    }
     if !bmp.is_null() {
         DeleteObject(bmp);
     }
@@ -2854,10 +2914,18 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-    let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    if wdc.is_null() || cr.right<=0 || h<=0 {
+        KillTimer(hwnd,4);
+        EndPaint(hwnd,&ps);
+        return;
+    }
+    let frame=take_frame(wdc,cr.right,h);
+    // A failed allocation falls back to direct GDI paint, never a null DC.
+    let dc=frame.as_ref().map_or(wdc,|b|b.dc);
+    let background=bg_layer(wdc,cr);
+    if background.is_null() || BitBlt(dc,0,0,cr.right,h,background,0,0,SRCCOPY)==0 {
+        fill(dc,cr,pal().bg,0);
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -3019,11 +3087,11 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    SelectObject(dc,of);
+    if let Some(frame)=frame {
+        BitBlt(wdc,0,0,cr.right,h,dc,0,0,SRCCOPY);
+        if IsWindowVisible(hwnd)!=0 {FRAME.set(Some(frame));}
+    }
     if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
         SetTimer(hwnd, 4, render_profile().frame_ms(), None); // next animation frame
     } else {
@@ -4112,7 +4180,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => place(hwnd),
+        WM_DISPLAYCHANGE => {release_frame();place(hwnd);}
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
@@ -4123,6 +4191,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SHAppBarMessage(ABM_REMOVE, &mut ab);
             if MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
             menubar::release();
+            release_frame();
+            // Delete the background DC before deleting its selected bitmap.
+            let (dc,bmp,_)=BG.replace((null_mut(),null_mut(),0));
+            if !dc.is_null(){DeleteDC(dc);}
+            if !bmp.is_null(){DeleteObject(bmp);}
+            let (fonts,_)=FONTS.replace(([null_mut();4],0));
+            for font in fonts {if !font.is_null(){DeleteObject(font);}}
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
             show_taskbar(OLD_STATE.get());
@@ -4583,5 +4658,35 @@ mod profile_tests {
         assert_eq!(p.magnification(),0.0);
         assert!(b.magnification()<a.magnification());
         assert!(p.rim_segments()<b.rim_segments() && b.rim_segments()<a.rim_segments());
+    }
+}
+
+#[cfg(test)]
+mod frame_buffer_tests {
+    use super::*;
+    #[test]
+    fn frame_allocation_is_bounded() {
+        assert!(frame_size_ok(3840,100));
+        assert!(!frame_size_ok(0,100));
+        assert!(!frame_size_ok(-1,100));
+        assert!(!frame_size_ok(i32::MAX,i32::MAX));
+    }
+    #[test]
+    fn same_size_reuses_buffer_and_resize_replaces_dimensions() {
+        unsafe {
+            let screen=GetDC(null_mut());
+            assert!(!screen.is_null());
+            let a=take_frame(screen,64,32).expect("compatible buffer");
+            let bitmap=a.bitmap;
+            FRAME.set(Some(a));
+            let b=take_frame(screen,64,32).unwrap();
+            assert_eq!(b.bitmap,bitmap);
+            FRAME.set(Some(b));
+            let c=take_frame(screen,128,32).unwrap();
+            assert!(c.matches(128,32));
+            drop(c);
+            release_frame();
+            ReleaseDC(null_mut(),screen);
+        }
     }
 }
