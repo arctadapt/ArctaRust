@@ -70,7 +70,7 @@ pub(crate) fn start_lnk(name: &str) -> PathBuf {
 pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), String> {
     // Pass data via the child process environment, never interpolate it into
     // elevated PowerShell source. Preserve Unicode paths and literal arguments.
-    let script = "$ErrorActionPreference = 'Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:ARCTARUST_SHORTCUT_PATH); $s.TargetPath=$env:ARCTARUST_SHORTCUT_TARGET; $s.Arguments=$env:ARCTARUST_SHORTCUT_ARGS; $s.Save()";
+    let script = "$ErrorActionPreference = 'Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:ARCTARUST_SHORTCUT_PATH); $s.TargetPath=$env:ARCTARUST_SHORTCUT_TARGET; $s.Arguments=[string]$env:ARCTARUST_SHORTCUT_ARGS; $s.Save()";
     let output = Command::new(system_command("powershell")?)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("ARCTARUST_SHORTCUT_PATH", lnk.as_os_str())
@@ -184,7 +184,8 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用"))?;
     WARN.lock().unwrap().clear();
-    init_soft();
+    // An unknown session must not redirect removal to the administrator's profile.
+    init()?;
     uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", p.name)))?;
     updater_sync();
     let w = WARN.lock().unwrap().clone();
@@ -195,7 +196,8 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 
 pub(crate) fn rollback() -> Result<String, String> {
     WARN.lock().unwrap().clear();
-    init_soft();
+    // An unknown session must not redirect removal to the administrator's profile.
+    init()?;
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
     // Preserve the registered recovery installer and journal directory when any
