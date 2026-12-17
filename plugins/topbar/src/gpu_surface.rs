@@ -272,7 +272,7 @@ pub(super) fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
 }
 
 /// Draw only synthetic content into a caller-owned surface.
-unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,hover:Option<usize>)->bool {
+unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,hover:Option<usize>,background:bool)->bool {
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     if frame_layout(width,height).is_none() || dc.is_null(){return false;}
     let paint=|r:RECT,c:u32|->bool{
@@ -282,7 +282,7 @@ unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,h
         DeleteObject(brush);
         ok
     };
-    let mut ok=paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
+    let mut ok=!background || paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
     for (i,[x,y,w,h]) in preview_tiles(width,height).into_iter().enumerate(){
         let [l,t,r,b]=[x as i32,y as i32,(x+w) as i32,(y+h) as i32];
         let base=[0xf2a263u32,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i];
@@ -298,7 +298,7 @@ fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
     frame_layout(width,height)?;
     unsafe{
         let mut frame=super::FrameBuffer::new(std::ptr::null_mut(),width as i32,height as i32,true)?;
-        if !paint_test_tiles(frame.dc,width,height,None){return None;}
+        if !paint_test_tiles(frame.dc,width,height,None,true){return None;}
         frame.bgrx().map(|pixels|pixels.to_vec())
     }
 }
@@ -401,9 +401,11 @@ struct PresenterHarness {
     hover:Option<usize>,
     painted_hover:Option<usize>,
     totals:UploadTotals,
+    glass:bool,
+    glass_cache:Option<Vec<u8>>,
 }
 impl PresenterHarness {
-    fn new()->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,painted_hover:None,totals:UploadTotals::default()}}
+    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,painted_hover:None,totals:UploadTotals::default(),glass,glass_cache:None}}
     fn set_hover(&mut self,w:u32,h:u32,x:i32,y:i32)->bool{
         let next=tile_at(w,h,x,y);
         if next==self.hover{return false;}
@@ -420,11 +422,17 @@ impl PresenterHarness {
         if resized {
             self.frame=None;
             self.frame=super::FrameBuffer::new(dc,w,h,true);
+            self.glass_cache=if self.glass{super::refraction::scene(w as u32,h as u32,1.0)}else{None};
         }
         let changed=resized || self.painted_hover!=self.hover;
         if changed {
             self.painted_hover=self.hover;
-            if !self.frame.as_ref().is_some_and(|f|paint_test_tiles(f.dc,w as u32,h as u32,self.hover)){
+            let background=self.glass_cache.as_ref();
+            let ok=self.frame.as_mut().is_some_and(|f|{
+                let copied=background.is_some_and(|pixels|f.copy_bgrx(pixels));
+                paint_test_tiles(f.dc,w as u32,h as u32,self.hover,!copied)
+            });
+            if !ok{
                 self.frame=None;
                 self.fallback();
             }
@@ -454,12 +462,12 @@ impl PresenterHarness {
             if let Some(frame)=self.frame.as_ref(){
                 if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
             }
-            let _=paint_test_tiles(dc,w as u32,h as u32,self.hover);
+            let _=paint_test_tiles(dc,w as u32,h as u32,self.hover,true);
         }
     }
 }
 
-pub(super) fn presenter_preview(){
+pub(super) fn presenter_preview(glass:bool){
     use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
     use std::{cell::RefCell,ptr::{null,null_mut}};
     thread_local!{
@@ -542,7 +550,7 @@ pub(super) fn presenter_preview(){
             WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,CW_USEDEFAULT,CW_USEDEFAULT,560,180,
             null_mut(),null_mut(),hi,null());
         if h.is_null(){return;}
-        HARNESS.set(Some(PresenterHarness::new()));
+        HARNESS.set(Some(PresenterHarness::new(glass)));
         title(h,false,UploadTotals::default());
         SetTimer(h,1,1000,None);
         ShowWindow(h,SW_SHOWNORMAL);

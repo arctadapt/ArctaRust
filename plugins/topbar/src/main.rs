@@ -38,6 +38,7 @@ mod visual;
 mod genie;
 mod compositor;
 mod gpu_surface;
+mod refraction;
 mod menubar;
 use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
@@ -2825,6 +2826,12 @@ impl FrameBuffer {
     fn matches(&self,width:i32,height:i32,prefer_dib:bool)->bool{
         self.width==width && self.height==height && self.prefer_dib==prefer_dib
     }
+    /// Copy initialized private pixels into the DIB after flushing GDI.
+    unsafe fn copy_bgrx(&mut self,pixels:&[u8])->bool{
+        if self.pixels.is_null() || pixels.len()!=self.pixel_len || GdiFlush()==0{return false;}
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(),self.pixels,self.pixel_len);
+        true
+    }
     /// Borrow only our own initialized DIB pixels after flushing GDI.
     /// The mutable borrow prevents safe concurrent drawing through this buffer.
     unsafe fn bgrx(&mut self)->Option<&[u8]>{
@@ -4279,9 +4286,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() {
     unsafe {
         // Diagnostic only: return before shell hooks, work-area or taskbar changes.
-        if std::env::args().any(|a|a=="--gpu-presenter-preview") {
+        if std::env::args().any(|a|a=="--gpu-presenter-preview" || a=="--glass-refraction-preview") {
             SetProcessDPIAware();
-            gpu_surface::presenter_preview();
+            gpu_surface::presenter_preview(std::env::args().any(|a|a=="--glass-refraction-preview"));
             return;
         }
         if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview" || a=="--gpu-overlay-preview") {
