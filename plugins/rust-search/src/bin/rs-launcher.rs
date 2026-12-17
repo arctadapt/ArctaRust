@@ -58,6 +58,7 @@ use windows_sys::Win32::{
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 use winrust_common::style::{pal, style, ui_face};
+use winrust_common::visual_material as material;
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
@@ -69,10 +70,10 @@ fn c_bg() -> Rgb {
     cr(pal().bg)
 }
 fn c_border() -> Rgb {
-    cr(pal().line)
+    cr(if material::enabled() { material::rim(pal().bg) } else { pal().line })
 }
 fn c_sel() -> Rgb {
-    cr(pal().active)
+    cr(if material::enabled() { material::selection(pal().bg, pal().accent) } else { pal().active })
 }
 fn c_accent() -> Rgb {
     cr(pal().accent)
@@ -771,7 +772,7 @@ unsafe fn apply_style(main: HWND) {
     }
     // Windows 11: rounded corners (square in the terminal and tiling styles), dark frame, border colour. Windows 10 rejects the corner attribute.
     let square = style().square();
-    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
+    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, if material::enabled() { material::dark(pal().bg) as i32 } else { !style().light() as i32 }, rgb(c_border()) as i32);
     let hr = DwmSetWindowAttribute(main, 33, &round as *const _ as _, 4);
     DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
     DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
@@ -1811,10 +1812,17 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    if material::enabled() {
+        // Native Spotlight-style inset field; the existing caret and hit geometry stay intact.
+        round_rect(g, p(10) as f32, p(8) as f32, (w - p(20)) as f32, p(INPUT_H - 16) as f32, 14.0 * s, c_border());
+        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::surface(pal().bg)));
+    }
     if nrows > 0 && v.purge.is_none() {
         let y = rows_top as f32 + v.sel_f * row_h;
         round_rect(g, p(PAD) as f32, y + 2.0 * s, (w - 2 * p(PAD)) as f32, row_h - 4.0 * s, 10.0 * s, c_sel());
-        round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
+        if !material::enabled() {
+            round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
+        }
     }
     GdipDeleteGraphics(g);
 
@@ -1826,7 +1834,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let shown = String::from_utf16_lossy(&v.text);
     if v.text.is_empty() {
         let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店") };
-        text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
+        let hint = if material::enabled() && !v.run { "Search files, apps and commands" } else { hint };
+        text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
         let mut size: SIZE = zeroed();
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);
