@@ -464,22 +464,125 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
 
 // Isolated, resizable presenter harness. The normal redirected HWND allows
 // GDI to draw when its private composition target has been detached.
+// Separate geometry for the interactive presenter: reserve 28% zoom
+// headroom in every slot so adjacent icons cannot overlap.
+fn presenter_tiles(width:u32,height:u32)->Vec<[f32;4]>{
+    if frame_layout(width,height).is_none(){return Vec::new();}
+    let size=44.0_f32.min(((width as f32-32.0)/6.0-6.0)/1.28)
+        .min((height as f32-16.0)/1.28);
+    if size<20.0{return Vec::new();}
+    let stride=size*1.28+6.0;
+    let first=(width as f32-stride*6.0)*0.5+stride*0.5;
+    (0..6).map(|i|[first+i as f32*stride-size*0.5,
+        (height as f32-size)*0.5,size,size]).collect()
+}
+fn presenter_hit(w:u32,h:u32,x:i32,y:i32)->Option<usize>{
+    // Keep hit targets independent of magnification to avoid hover jitter.
+    presenter_tiles(w,h).iter().position(|&[l,t,a,b]|
+        (x as f32)>=l-a*0.14 && (x as f32)<l+a*1.14 &&
+        (y as f32)>=t-b*0.14 && (y as f32)<t+b*1.14)
+}
+unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool)->bool{
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    if dc.is_null()||frame_layout(width,height).is_none(){return false;}
+    let paint=|r:RECT,c:u32|->bool{
+        let brush=CreateSolidBrush(c);
+        if brush.is_null(){return false;}
+        let ok=FillRect(dc,&r,brush)!=0;
+        DeleteObject(brush);
+        ok
+    };
+    let mut ok=!background||paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
+    for (i,[x,y,w,h]) in presenter_tiles(width,height).into_iter().enumerate(){
+        let level=levels[i].min(100) as f32/100.0;
+        let scale=1.0+0.28*level;
+        let (cx,cy)=(x+w*0.5,y+h*0.5);
+        let (l,t,r,b)=((cx-w*scale*0.5).floor() as i32,(cy-h*scale*0.5).floor() as i32,
+            (cx+w*scale*0.5).ceil() as i32,(cy+h*scale*0.5).ceil() as i32);
+        let base=[0xf2a263u32,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i];
+        let color=super::mix(base,0xffffff,0.25*level);
+        // Rounded tile using only private GDI objects; restore selected objects.
+        let brush=CreateSolidBrush(color);
+        if brush.is_null(){return false;}
+        let old_brush=SelectObject(dc,brush);
+        let old_pen=SelectObject(dc,GetStockObject(NULL_PEN));
+        if old_brush.is_null()||old_pen.is_null(){
+            if !old_brush.is_null(){SelectObject(dc,old_brush);}
+            if !old_pen.is_null(){SelectObject(dc,old_pen);}
+            DeleteObject(brush);
+            return false;
+        }
+        ok &= RoundRect(dc,l,t,r,b,12,12)!=0;
+        SelectObject(dc,old_pen);
+        SelectObject(dc,old_brush);
+        DeleteObject(brush);
+        ok &= paint(RECT{left:l+7,top:t+7,right:r-7,bottom:t+10},0xffffff);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod presenter_geometry_tests{
+    use super::*;
+    #[test]
+    fn preview_slots_reserve_zoom_headroom(){
+        for (w,h) in [(320,100),(432,72),(560,180),(1600,400)]{
+            let tiles=presenter_tiles(w,h);
+            assert_eq!(tiles.len(),6);
+            for (i,&[x,y,a,b]) in tiles.iter().enumerate(){
+                assert!(x-a*0.14>=0.0 && y-b*0.14>=0.0);
+                assert!(x+a*1.14<=w as f32 && y+b*1.14<=h as f32);
+                assert_eq!(presenter_hit(w,h,(x+a/2.0) as i32,(y+b/2.0) as i32),Some(i));
+                if i+1<tiles.len(){assert!(x+a*1.14<tiles[i+1][0]-tiles[i+1][2]*0.14);}
+            }
+        }
+        assert!(presenter_tiles(16,16).is_empty());
+        assert_eq!(presenter_hit(560,180,-1,-1),None);
+    }
+}
+
 struct PresenterHarness {
     frame:Option<super::FrameBuffer>,
     backend:Option<(Sample,PixelPresenter)>,
     try_gpu:bool,
     hover:Option<usize>,
-    painted_hover:Option<usize>,
+    motion:[super::visual::Spring;6],
+    painted_motion:[u8;6],
+    last_tick:std::time::Instant,
+    animating:bool,
     totals:UploadTotals,
     glass:bool,
     glass_cache:Option<Vec<u8>>,
 }
 impl PresenterHarness {
-    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,painted_hover:None,totals:UploadTotals::default(),glass,glass_cache:None}}
+    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),glass,glass_cache:None}}
     fn set_hover(&mut self,w:u32,h:u32,x:i32,y:i32)->bool{
-        let next=tile_at(w,h,x,y);
+        let next=presenter_hit(w,h,x,y);
         if next==self.hover{return false;}
         self.hover=next;true
+    }
+    fn targets(&self)->[f32;6]{
+        std::array::from_fn(|i|match self.hover {
+            Some(j)=>super::visual::dock_zoom(
+                (i==j) as u8 as f32,
+                (i.abs_diff(j)==1) as u8 as f32,
+                (i.abs_diff(j)==2) as u8 as f32)/0.28,
+            None=>0.0,
+        })
+    }
+    fn levels(&self)->[u8;6]{
+        std::array::from_fn(|i|(self.motion[i].value()*100.0).round() as u8)
+    }
+    fn tick(&mut self)->(bool,bool){
+        let now=std::time::Instant::now();
+        let dt=now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick=now;
+        let before=self.levels();
+        let targets=self.targets();
+        for (spring,target) in self.motion.iter_mut().zip(targets){spring.step(target,dt);}
+        let active=self.motion.iter().zip(targets).any(|(s,t)|!s.settled(t));
+        self.animating=active;
+        (before!=self.levels(),active)
     }
     fn fallback(&mut self){
         self.backend=None;
@@ -494,13 +597,14 @@ impl PresenterHarness {
             self.frame=super::FrameBuffer::new(dc,w,h,true);
             self.glass_cache=if self.glass{super::refraction::scene(w as u32,h as u32,1.0)}else{None};
         }
-        let changed=resized || self.painted_hover!=self.hover;
+        let levels=self.levels();
+        let changed=resized || self.painted_motion!=levels;
         if changed {
-            self.painted_hover=self.hover;
+            self.painted_motion=levels;
             let background=self.glass_cache.as_ref();
             let ok=self.frame.as_mut().is_some_and(|f|{
                 let copied=background.is_some_and(|pixels|f.copy_bgrx(pixels));
-                paint_test_tiles(f.dc,w as u32,h as u32,self.hover,!copied)
+                paint_presenter_tiles(f.dc,w as u32,h as u32,levels,!copied)
             });
             if !ok{
                 self.frame=None;
@@ -532,7 +636,7 @@ impl PresenterHarness {
             if let Some(frame)=self.frame.as_ref(){
                 if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
             }
-            let _=paint_test_tiles(dc,w as u32,h as u32,self.hover,true);
+            let _=paint_presenter_tiles(dc,w as u32,h as u32,levels,true);
         }
     }
 }
@@ -547,6 +651,23 @@ pub(super) fn presenter_preview(glass:bool){
         let name=if gpu{format!("GPU | full {} partial {} skipped {} | {} KiB | F: GDI",totals.full,totals.partial,totals.skipped,totals.bytes/1024)}else{"ArctaRust Presenter | GDI fallback".to_string()};
         let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
         unsafe{SetWindowTextW(h,text.as_ptr());}
+    }
+    // Only the private preview HWND gets animation ticks. The one-second
+    // health timer remains independent; no frame timer runs once settled.
+    fn start_motion(h:HWND){
+        HARNESS.with_borrow_mut(|slot|{
+            if let Some(state)=slot.as_mut(){
+                if !state.animating{
+                    state.last_tick=std::time::Instant::now();
+                    state.animating=unsafe{SetTimer(h,2,16,None)}!=0;
+                    if !state.animating{
+                        let targets=state.targets();
+                        for (s,t) in state.motion.iter_mut().zip(targets){s.step(t,0.25);}
+                        unsafe{InvalidateRect(h,null(),0);}
+                    }
+                }
+            }
+        });
     }
     unsafe extern "system" fn proc(h:windows_sys::Win32::Foundation::HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         match msg{
@@ -581,7 +702,7 @@ pub(super) fn presenter_preview(glass:bool){
             WM_MOUSEMOVE=>{
                 let mut rc:RECT=std::mem::zeroed();GetClientRect(h,&mut rc);
                 let x=(l&0xffff) as i16 as i32;let y=((l>>16)&0xffff) as i16 as i32;
-                if HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_hover(rc.right.max(0) as u32,rc.bottom.max(0) as u32,x,y))){InvalidateRect(h,null(),0);}
+                if HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_hover(rc.right.max(0) as u32,rc.bottom.max(0) as u32,x,y))){start_motion(h);}
                 0
             }
             WM_TIMER if w==1=>{
@@ -589,7 +710,7 @@ pub(super) fn presenter_preview(glass:bool){
                 let mut pt:windows_sys::Win32::Foundation::POINT=std::mem::zeroed();
                 let cursor=GetCursorPos(&mut pt)!=0 && ScreenToClient(h,&mut pt)!=0;
                 let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_hover(rc.right.max(0) as u32,rc.bottom.max(0) as u32,if cursor{pt.x}else{-1},if cursor{pt.y}else{-1})));
-                if changed{InvalidateRect(h,null(),0);}
+                if changed{start_motion(h);}
                 let failed=HARNESS.with_borrow_mut(|slot|{
                     let Some(state)=slot.as_mut()else{return false};
                     if state.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
@@ -599,6 +720,12 @@ pub(super) fn presenter_preview(glass:bool){
                 if failed{title(h,false,UploadTotals::default());InvalidateRect(h,null(),0);}
                 0
             }
+            WM_TIMER if w==2=>{
+                let (changed,active)=HARNESS.with_borrow_mut(|slot|slot.as_mut().map_or((false,false),|state|state.tick()));
+                if changed{InvalidateRect(h,null(),0);}
+                if !active{KillTimer(h,2);}
+                0
+            }
             WM_KEYDOWN if w==0x46=>{
                 HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.fallback();}});
                 title(h,false,UploadTotals::default());
@@ -606,8 +733,8 @@ pub(super) fn presenter_preview(glass:bool){
                 0
             }
             WM_KEYDOWN if w==0x1b=>{PostMessageW(h,WM_CLOSE,0,0);0}
-            WM_CLOSE=>{KillTimer(h,1);drop(HARNESS.take());DestroyWindow(h);0}
-            WM_DESTROY=>{drop(HARNESS.take());PostQuitMessage(0);0}
+            WM_CLOSE=>{KillTimer(h,1);KillTimer(h,2);drop(HARNESS.take());DestroyWindow(h);0}
+            WM_DESTROY=>{KillTimer(h,1);KillTimer(h,2);drop(HARNESS.take());PostQuitMessage(0);0}
             _=>DefWindowProcW(h,msg,w,l),
         }
     }
