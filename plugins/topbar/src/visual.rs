@@ -140,3 +140,54 @@ mod geometry_tests {
         assert!((glass_tile_color(base, rgb(230, 230, 230)) & 255) > (glass_tile_color(base, rgb(25, 25, 25)) & 255));
     }
 }
+
+// Analytic critically damped spring. Exact solution per elapsed interval:
+// no variable-step integration error, no overshoot for a stationary start.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Spring {
+    position: f32,
+    velocity: f32,
+}
+impl Spring {
+    pub(super) fn step(&mut self, target: f32, dt: f32) {
+        let target = target.clamp(0.0, 1.0);
+        let dt = dt.clamp(0.0, 0.25);
+        let omega = 28.0;
+        let x = self.position - target;
+        let c = self.velocity + omega * x;
+        let decay = (-omega * dt).exp();
+        let pos = target + (x + c * dt) * decay;
+        let vel = (self.velocity - omega * c * dt) * decay;
+        self.position = pos.clamp(0.0, 1.0);
+        self.velocity = if pos != self.position { 0.0 } else { vel };
+        if self.settled(target) { self.position = target; self.velocity = 0.0; }
+    }
+    pub(super) fn value(&self) -> f32 { self.position }
+    pub(super) fn settled(&self, target: f32) -> bool {
+        (self.position - target).abs() <= 0.001 && self.velocity.abs() <= 0.025
+    }
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use super::*;
+    #[test]
+    fn spring_is_frame_rate_independent() {
+        let mut a = Spring::default();
+        let mut b = Spring::default();
+        for _ in 0..12 { a.step(1.0, 1.0 / 60.0); }
+        for _ in 0..24 { b.step(1.0, 1.0 / 120.0); }
+        assert!((a.value() - b.value()).abs() < 0.001);
+    }
+    #[test]
+    fn retarget_stays_bounded_and_finishes() {
+        let mut s = Spring::default();
+        for _ in 0..4 { s.step(1.0, 0.016); }
+        for _ in 0..120 {
+            s.step(0.0, 0.016);
+            assert!((0.0..=1.0).contains(&s.value()));
+        }
+        assert_eq!(s.value(), 0.0);
+        assert!(s.settled(0.0));
+    }
+}

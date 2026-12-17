@@ -35,8 +35,9 @@ mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
 mod visual;
+mod genie;
 mod menubar;
-use visual::{dock_ease, visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size};
+use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -295,6 +296,7 @@ thread_local! {
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
+    static DOCK_SPRINGS: RefCell<HashMap<i32, (Spring, u64)>> = RefCell::new(HashMap::new());
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
@@ -954,6 +956,7 @@ unsafe fn place(hwnd: HWND) {
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
     let mut work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
     // The optional upper strip shares this process and the existing work-area recovery.
+    if !dock() { DOCK_SPRINGS.with_borrow_mut(|m| m.clear()); }
     let menu_height = menubar::sync(hwnd, cx, cy);
     if menu_height > 0 { work.top = work.top.max(menu_height); }
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
@@ -2078,7 +2081,17 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn dock_hover(key: i32, on: bool) -> f32 {
-    dock_ease(hover_progress(key, on))
+    let now = now_ms();
+    let target = if on { 1.0 } else { 0.0 };
+    let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
+        let (spring, last) = springs.entry(key).or_insert((Spring::default(), now));
+        let dt = now.saturating_sub(*last).min(250) as f32 / 1000.0;
+        *last = now;
+        spring.step(target, dt);
+        (spring.value(), !spring.settled(target))
+    });
+    if moving { BUSY.set(true); }
+    v
 }
 
 unsafe fn hover_progress(key: i32, on: bool) -> f32 {

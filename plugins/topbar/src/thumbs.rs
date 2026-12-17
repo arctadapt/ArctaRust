@@ -3,7 +3,7 @@
 use super::*;
 use windows_sys::Win32::{
     Foundation::SIZE,
-    Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties},
+    Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmIsCompositionEnabled, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties},
 };
 
 /// Card size and spacing before scaling (sc()).
@@ -75,14 +75,23 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
+    let mut composition = 0;
+    let composed = DwmIsCompositionEnabled(&mut composition) == 0 && composition != 0;
     wins.iter().zip(rects).map(|(&w, r)| {
         let mut id = 0isize;
-        if IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
+        if !composed || IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
             return 0;
         }
         let mut src = SIZE { cx: 0, cy: 0 };
-        DwmQueryThumbnailSourceSize(id, &mut src);
+        if DwmQueryThumbnailSourceSize(id, &mut src) != 0 || src.cx <= 0 || src.cy <= 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let a = preview_area(r);
+        if a.right <= a.left || a.bottom <= a.top {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let (aw, ah) = ((a.right - a.left) as f32, (a.bottom - a.top) as f32);
         let k = if src.cx > 0 && src.cy > 0 { (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0) } else { 1.0 };
         let (dw, dh) = ((src.cx as f32 * k) as i32, (src.cy as f32 * k) as i32);
@@ -95,7 +104,10 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
             fVisible: 1,
             fSourceClientAreaOnly: 0,
         };
-        DwmUpdateThumbnailProperties(id, &p);
+        if DwmUpdateThumbnailProperties(id, &p) != 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         id
     }).collect()
 }
