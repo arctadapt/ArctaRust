@@ -590,6 +590,52 @@ mod presenter_geometry_tests{
     }
 }
 
+// Profiles are local to this diagnostic; they never change the live shell.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PreviewProfile { Performance, Balanced, Aesthetic }
+impl PreviewProfile {
+    fn name(self)->&'static str {
+        match self {Self::Performance=>"Performance",Self::Balanced=>"Balanced",Self::Aesthetic=>"Aesthetic"}
+    }
+    fn from_key(key:usize)->Option<Self>{
+        match key {0x31=>Some(Self::Performance),0x32=>Some(Self::Balanced),0x33=>Some(Self::Aesthetic),_=>None}
+    }
+    fn zoom_factor(self)->f32{
+        match self {Self::Performance=>0.0,Self::Balanced=>0.5,Self::Aesthetic=>1.0}
+    }
+    fn glass(self)->bool{self==Self::Aesthetic}
+    fn gpu(self)->bool{self!=Self::Performance}
+}
+
+#[cfg(test)]
+mod preview_profile_tests{
+    use super::*;
+    #[test]
+    fn profile_controls_are_explicit_and_bounded(){
+        assert_eq!(PreviewProfile::from_key(0x31),Some(PreviewProfile::Performance));
+        assert_eq!(PreviewProfile::from_key(0x32),Some(PreviewProfile::Balanced));
+        assert_eq!(PreviewProfile::from_key(0x33),Some(PreviewProfile::Aesthetic));
+        assert_eq!(PreviewProfile::from_key(0x34),None);
+        assert!(!PreviewProfile::Performance.gpu());
+        assert!(!PreviewProfile::Balanced.glass());
+        assert!(PreviewProfile::Aesthetic.glass());
+        assert_eq!(PreviewProfile::Balanced.zoom_factor(),0.5);
+    }
+    #[test]
+    fn profile_change_resets_private_animation(){
+        let mut h=PresenterHarness::new(true);
+        h.hover=Some(2);
+        assert_eq!(h.targets()[2],1.0);
+        assert!(h.set_profile(PreviewProfile::Balanced));
+        assert_eq!(h.targets()[2],0.5);
+        assert!(h.set_profile(PreviewProfile::Performance));
+        assert_eq!(h.targets(),[0.0;6]);
+        assert_eq!(h.levels(),[0;6]);
+        assert!(!h.animating);
+        assert!(!h.set_profile(PreviewProfile::Performance));
+    }
+}
+
 struct PresenterHarness {
     frame:Option<super::FrameBuffer>,
     backend:Option<(Sample,PixelPresenter)>,
@@ -600,11 +646,22 @@ struct PresenterHarness {
     last_tick:std::time::Instant,
     animating:bool,
     totals:UploadTotals,
-    glass:bool,
+    profile:PreviewProfile,
     glass_cache:Option<Vec<u8>>,
 }
 impl PresenterHarness {
-    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),glass,glass_cache:None}}
+    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),profile:if glass{PreviewProfile::Aesthetic}else{PreviewProfile::Balanced},glass_cache:None}}
+    fn set_profile(&mut self,profile:PreviewProfile)->bool{
+        if self.profile==profile{return false;}
+        self.profile=profile;
+        self.frame=None;
+        self.glass_cache=None;
+        self.motion=[super::visual::Spring::default();6];
+        self.painted_motion=[0;6];
+        self.animating=false;
+        if !profile.gpu(){self.backend=None;}
+        true
+    }
     fn set_hover(&mut self,w:u32,h:u32,x:i32,y:i32)->bool{
         let next=presenter_hit(w,h,x,y);
         if next==self.hover{return false;}
@@ -615,7 +672,7 @@ impl PresenterHarness {
             Some(j)=>super::visual::dock_zoom(
                 (i==j) as u8 as f32,
                 (i.abs_diff(j)==1) as u8 as f32,
-                (i.abs_diff(j)==2) as u8 as f32)/0.28,
+                (i.abs_diff(j)==2) as u8 as f32)/0.28*self.profile.zoom_factor(),
             None=>0.0,
         })
     }
@@ -644,7 +701,7 @@ impl PresenterHarness {
         if resized {
             self.frame=None;
             self.frame=super::FrameBuffer::new(dc,w,h,true);
-            self.glass_cache=if self.glass{super::refraction::scene(w as u32,h as u32,1.0)}else{None};
+            self.glass_cache=if self.profile.glass(){super::refraction::scene(w as u32,h as u32,1.0)}else{None};
         }
         let levels=self.levels();
         let changed=resized || self.painted_motion!=levels;
@@ -663,7 +720,7 @@ impl PresenterHarness {
         if self.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
             self.fallback();
         }
-        if self.try_gpu {
+        if self.try_gpu && self.profile.gpu() {
             let result=(||->Result<Damage>{
                 let pixels=self.frame.as_mut().and_then(|f|f.bgrx()).ok_or_else(||Error::from_hresult(E_FAIL))?;
                 if let Some((sample,presenter))=self.backend.as_mut(){
@@ -696,17 +753,22 @@ pub(super) fn presenter_preview(glass:bool){
     thread_local!{
         static HARNESS:RefCell<Option<PresenterHarness>>=const{RefCell::new(None)};
     }
-    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool,totals:UploadTotals){
-        let name=if gpu{format!("GPU | full {} partial {} skipped {} | {} KiB | F: GDI",totals.full,totals.partial,totals.skipped,totals.bytes/1024)}else{"ArctaRust Presenter | GDI fallback".to_string()};
+    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool,totals:UploadTotals,profile:PreviewProfile){
+        let backend=if gpu{"GPU"}else{"GDI"};
+        let name=format!("ArctaRust | {} | {} | {} KiB | 1/2/3: profile, F: GDI",profile.name(),backend,totals.bytes/1024);
         let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
         unsafe{SetWindowTextW(h,text.as_ptr());}
+    }
+    fn refresh_title(h:HWND){
+        let info=HARNESS.with_borrow(|slot|slot.as_ref().map(|state|(state.backend.is_some(),state.totals,state.profile)));
+        if let Some((gpu,totals,profile))=info{title(h,gpu,totals,profile);}
     }
     // Only the private preview HWND gets animation ticks. The one-second
     // health timer remains independent; no frame timer runs once settled.
     fn start_motion(h:HWND){
         HARNESS.with_borrow_mut(|slot|{
             if let Some(state)=slot.as_mut(){
-                if !state.animating{
+                if !state.animating && state.profile.zoom_factor()>0.0{
                     state.last_tick=std::time::Instant::now();
                     state.animating=unsafe{SetTimer(h,2,16,None)}!=0;
                     if !state.animating{
@@ -742,9 +804,10 @@ pub(super) fn presenter_preview(glass:bool){
                     }
                     let gpu=state.backend.is_some();
                     let totals=state.totals;
+                    let profile=state.profile;
                     EndPaint(h,&ps);
                     HARNESS.set(Some(state));
-                    if was_gpu!=gpu || before!=totals {title(h,gpu,totals);}
+                    if was_gpu!=gpu || before!=totals {title(h,gpu,totals,profile);}
                 }else{EndPaint(h,&ps);}
                 0
             }
@@ -766,7 +829,7 @@ pub(super) fn presenter_preview(glass:bool){
                         state.fallback();true
                     }else{false}
                 });
-                if failed{title(h,false,UploadTotals::default());InvalidateRect(h,null(),0);}
+                if failed{InvalidateRect(h,null(),0);refresh_title(h);}
                 0
             }
             WM_TIMER if w==2=>{
@@ -775,9 +838,20 @@ pub(super) fn presenter_preview(glass:bool){
                 if !active{KillTimer(h,2);}
                 0
             }
+            WM_KEYDOWN if PreviewProfile::from_key(w).is_some()=>{
+                let profile=PreviewProfile::from_key(w).unwrap();
+                let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_profile(profile)));
+                if changed{
+                    KillTimer(h,2);
+                    start_motion(h);
+                    InvalidateRect(h,null(),0);
+                    refresh_title(h);
+                }
+                0
+            }
             WM_KEYDOWN if w==0x46=>{
                 HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.fallback();}});
-                title(h,false,UploadTotals::default());
+                refresh_title(h);
                 InvalidateRect(h,null(),0);
                 0
             }
@@ -797,7 +871,7 @@ pub(super) fn presenter_preview(glass:bool){
             null_mut(),null_mut(),hi,null());
         if h.is_null(){return;}
         HARNESS.set(Some(PresenterHarness::new(glass)));
-        title(h,false,UploadTotals::default());
+        refresh_title(h);
         SetTimer(h,1,1000,None);
         ShowWindow(h,SW_SHOWNORMAL);
         InvalidateRect(h,null(),0);
