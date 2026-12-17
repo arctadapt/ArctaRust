@@ -198,7 +198,8 @@ pub(super) fn preview(genie: Option<bool>) {
     unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
         unsafe {
             match msg {
-                WM_CLOSE | WM_TIMER => { PostQuitMessage(0); 0 }
+                WM_CLOSE => { PostQuitMessage(0); 0 }
+                WM_TIMER if w==1 => {PostQuitMessage(0);0}
                 WM_KEYDOWN if w == 0x1b => { PostQuitMessage(0); 0 }
                 WM_DESTROY => { PostQuitMessage(0); 0 }
                 _ => DefWindowProcW(h,msg,w,l),
@@ -227,14 +228,28 @@ pub(super) fn preview(genie: Option<bool>) {
             Ok(sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
+                    let health_timer=SetTimer(h,2,1000,None);
                     let mut msg:MSG=std::mem::zeroed();
+                    let mut lost=None;
                     while GetMessageW(&mut msg,null_mut(),0,0)>0 {
+                        if msg.hwnd==h && msg.message==WM_TIMER && msg.wParam==2 {
+                            if let Err(err)=sample.gpu._d3d.GetDeviceRemovedReason() {
+                                lost=Some(err);break;
+                            }
+                            continue;
+                        }
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
                     KillTimer(h,1);
-                }
-                drop(sample);
+                    if health_timer!=0 {KillTimer(h,2);}
+                    ShowWindow(h,SW_HIDE);
+                    drop(sample);
+                    if let Some(err)=lost {
+                        let message=wide(&format!("GPU device became unavailable: {err}. Preview closed; active GDI shell unchanged."));
+                        MessageBoxW(h,message.as_ptr(),title.as_ptr(),MB_OK|MB_ICONINFORMATION);
+                    }
+                } else {drop(sample);}
             }
             Err(err) => {
                 let message=wide(&format!("GPU preview unavailable: {err}. The active shell has not been changed."));
