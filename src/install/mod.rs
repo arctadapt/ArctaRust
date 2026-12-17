@@ -195,7 +195,14 @@ pub(crate) fn rollback() -> Result<String, String> {
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
-    updater_sync(); // nothing left: the update task and the installer copy go too
+    // Preserve the registered recovery installer and journal directory when any
+    // uninstall fails. A later retry may still need both, even if the plugin's
+    // installed predicate is now false after a partially completed uninstall.
+    if errs.is_empty() {
+        updater_sync();
+    } else {
+        log(&format!("rollback incomplete; recovery files retained: {}", errs.join("; ")));
+    }
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {
         log(&format!("rollback: {warnings}"));
