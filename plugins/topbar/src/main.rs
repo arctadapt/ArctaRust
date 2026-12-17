@@ -1958,9 +1958,10 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
 
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
-    let clock = (w - sc(6) - clock_w(), w - sc(6));
+    let compact = dock() && menubar::active();
+    let clock = (w - sc(6) - if compact { 0 } else { clock_w() }, w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
-    let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+    let sys = (power.0 - sc(4) - if compact { sc(SYS_LANG) } else { sys_w() }, power.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
@@ -2012,6 +2013,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.sys.0 {
         let d = x - l.sys.0;
+        if dock() && menubar::active() { return if d < sc(SYS_LANG) { LANG } else { NONE }; }
         let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
         return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
     }
@@ -2882,6 +2884,13 @@ unsafe fn paint(hwnd: HWND) {
     widgets::paint(dc, l.wid.0, top, bot);
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+    // In split mode the upper strip owns status and calendar. Keep language, tray, power and widgets here.
+    if dock() && menubar::active() {
+        glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
+        SelectObject(dc, f_txt);
+        text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
+        break 'horiz;
+    }
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
@@ -3784,6 +3793,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         LANG => l.sys.0 + sc(21),
+        WIFI_I | VOL_I | BAT_I if dock() && menubar::active() => l.sys.1,
         WIFI_I => l.sys.0 + sc(58),
         VOL_I => l.sys.0 + sc(90),
         BAT_I => l.sys.0 + sc(130),

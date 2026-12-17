@@ -70,9 +70,12 @@ unsafe fn snapshot() -> Model {
         time: format!("{date}  {time}"), palette: [p.bg, p.text, p.line] }
 }
 
+/// Only hide duplicate Dock controls once the replacement window exists.
+pub(super) fn active() -> bool { !WINDOW.get().is_null() }
+
 /// Returns the reserved height only if the upper window actually exists.
 pub(super) unsafe fn sync(bar: HWND, width: i32, height: i32) -> i32 {
-    if !dock() || width < 240 || height < sc(120) {
+    if !dock() || width < sc(720) || height < sc(120) {
         release();
         return 0;
     }

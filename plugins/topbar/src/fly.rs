@@ -699,7 +699,7 @@ fn note_x(w: i32, i: i32) -> RECT {
 
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
+        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders() + quick_header()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, 640),
@@ -781,8 +781,10 @@ fn set_order(o: [u8; TILES as usize]) {
 }
 
 /// Top left of grid place `p`, in unscaled pixels.
+fn quick_header() -> i32 { if dock() { 36 } else { 0 } }
+
 fn slot(p: usize) -> (i32, i32) {
-    (16 + 112 * (p % 3) as i32, 16 + 84 * (p / 3) as i32)
+    (16 + 112 * (p % 3) as i32, 16 + quick_header() + 84 * (p / 3) as i32)
 }
 
 /// Top left of a tile, in unscaled pixels.
@@ -847,12 +849,12 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     TILE_POS.set(pos);
     pos.map(|(x, y)| (x.round() as i32, y.round() as i32))
 }
-const SL_TOP: i32 = 16 + 84 * 3 + 4; // the sliders' first row, under the tiles
+fn slider_top() -> i32 { 16 + 84 * 3 + 4 + quick_header() } // first row under tiles
 const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
 
 /// The player card: under the sliders, above the footer.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 12;
+    let t = slider_top() + 44 * sliders() + 12;
     r(16, t, w - 16, t + MEDIA_H - 8)
 }
 
@@ -915,7 +917,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 let x = mc.right - sc(16 + 40 * (3 - j as i32));
                 v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
             }
-            let mut y = SL_TOP;
+            let mut y = slider_top();
             if BRIGHT.load(Relaxed) >= 0 {
                 v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
                 y += 44;
@@ -1624,6 +1626,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
 
     match k {
         Kind::Quick => {
+            if dock() {
+                SelectObject(dc, f_head);
+                text(dc, "Control Center", r(16, 10, w - 16, 42), pal().text, DT_LEFT);
+            }
             let rs = rects(k);
             let q = WIFI.get();
             let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
@@ -1667,8 +1673,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
                 let on = states[i];
                 let base = if on { mix(card, pal().accent, 0.12) } else { card };
-                surface(dc, full, base, sc(18));
-                g(Act::Tile(i as u8), inset(full, 1), base, mix(base, pal().text, 0.05), sc(16));
+                surface(dc, full, base, sc(if dock() { 24 } else { 18 }));
+                let inner = if dock() { glass_tile_color(base, pal().bg) } else { base };
+                g(Act::Tile(i as u8), inset(full, 1), inner, mix(inner, pal().text, 0.05), sc(if dock() { 22 } else { 16 }));
                 // the round icon badge: lit in the accent when on
                 let badge = r(tl + 12, tt + 12, tl + 44, tt + 44);
                 fill(dc, badge, if on { pal().accent } else { mix(card, pal().text, 0.08) }, sc(32));
@@ -1695,8 +1702,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
             // sliders sit together on one card
             let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
-            let mut y = SL_TOP;
+            surface(dc, r(16, slider_top() - 4, w - 16, slider_top() + 4 + 44 * n), card, sc(if dock() { 24 } else { 18 }));
+            let mut y = slider_top();
             let b = BRIGHT.load(Relaxed);
             if b >= 0 {
                 SelectObject(dc, f_glyph);
