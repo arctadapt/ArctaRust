@@ -442,42 +442,87 @@ pub fn start_toggle(path: &str) {
     APP_REV.fetch_add(1,Relaxed);
 }
 
-static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
-/// and adds them to the app list, where the normal ranking picks them up. Debounced; the panel repaints when they arrive.
-fn find_loose_exes(hw: HWND) {
-    let q = QUERY.with_borrow(|q| q.trim().to_string());
-    let gen_ = EXE_GEN.fetch_add(1, Relaxed) + 1;
-    let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
-    if q.chars().count() < 2 || !rs.is_file() {
-        return;
+// Loose executable matches belong to the current query, not the installed
+// application catalog. Keep at most one in-flight request and one pending.
+const LOOSE_LIMIT:usize=12;
+#[derive(Default)]
+struct LooseSearch {
+    generation:u64,
+    query:String,
+    pending:Option<(u64,String)>,
+    busy:bool,
+    results:Vec<(String,Vec<u16>)>,
+}
+impl LooseSearch {
+    fn reset(&mut self,q:String){
+        self.generation=self.generation.wrapping_add(1);
+        self.query=q;
+        self.pending=None;
+        if !self.results.is_empty(){
+            self.results.clear();
+            APP_REV.fetch_add(1,Relaxed);
+        }
     }
-    let hw = hw as isize;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if EXE_GEN.load(Relaxed) != gen_ {
-            return; // typed on: a newer search is coming
+    fn publish(&mut self,generation:u64,mut results:Vec<(String,Vec<u16>)>)->bool{
+        if self.generation!=generation{return false;}
+        results.truncate(LOOSE_LIMIT);
+        if self.results!=results{
+            self.results=results;
+            APP_REV.fetch_add(1,Relaxed);
         }
-        // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
-        let found = winrust_common::search::ask_all(&q);
-        let mut apps = APPS.lock().unwrap();
-        let mut added = false;
-        for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
-            let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
-                continue;
+        true
+    }
+}
+static LOOSE:std::sync::LazyLock<Mutex<LooseSearch>>=std::sync::LazyLock::new(||Mutex::new(LooseSearch::default()));
+
+fn clear_loose_exes(){
+    LOOSE.lock().unwrap().reset(String::new());
+}
+
+fn find_loose_exes(){
+    let q=QUERY.with_borrow(|q|q.trim().to_string());
+    let rs=PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
+    let mut state=LOOSE.lock().unwrap();
+    if state.query==q{return;}
+    state.reset(q.clone());
+    if q.chars().count()<2 || !rs.is_file(){return;}
+    state.pending=Some((state.generation,q));
+    if state.busy{return;}
+    state.busy=true;
+    drop(state);
+    // One short-lived worker per burst, with no direct HWND access. A
+    // completed request is published only if the query is still current.
+    if std::thread::Builder::new().name("launchpad-search".into()).spawn(||{
+        loop{
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let job={
+                let mut state=LOOSE.lock().unwrap();
+                match state.pending.take(){
+                    Some(job)=>job,
+                    None=>{state.busy=false;return;}
+                }
+            };
+            let (generation,q)=job;
+            let found=winrust_common::search::ask_all(&q);
+            let mut matches=Vec::new();
+            for line in found.iter().filter(|l|l.to_lowercase().ends_with(".exe")){
+                let path=wide(line);
+                if matches.iter().any(|(_,p)|p==&path){continue;}
+                let name=std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                matches.push((name,path));
+                if matches.len()>=LOOSE_LIMIT{break;}
             }
-            let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
+            let mut state=LOOSE.lock().unwrap();
+            state.publish(generation,matches);
+            // The existing Start timer observes APP_REV and repaints. No
+            // stale HWND can be invalidated by the search worker.
+            if state.pending.is_none(){state.busy=false;return;}
         }
-        if added {APP_REV.fetch_add(1,Relaxed);}
-        drop(apps);
-        if added {
-            unsafe { InvalidateRect(hw as HWND, null(), 0) };
-        }
-    });
+    }).is_err(){
+        let mut state=LOOSE.lock().unwrap();
+        state.busy=false;
+        state.pending=None;
+    }
 }
 
 fn filtered() -> Vec<(String,Vec<u16>)> {
@@ -503,9 +548,12 @@ fn filtered() -> Vec<(String,Vec<u16>)> {
         let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
         return grouped(&paths, v, &OPEN_GROUP.lock().unwrap()).into_iter().filter_map(|i| apps.get(i).cloned()).collect();
     }
+    // Query-local results are never added to APPS or shown on the empty grid.
+    let loose=LOOSE.lock().unwrap();
+    let candidates:Vec<_>=apps.iter().chain(loose.results.iter().filter(|a|loose.query.to_lowercase()==q.trim() && !apps.iter().any(|b|b.1==a.1))).collect();
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
-    let mut v: Vec<(u8, u32, usize)> = apps
+    let mut v: Vec<(u8, u32, usize)> = candidates
         .iter()
         .enumerate()
         .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
@@ -516,7 +564,7 @@ fn filtered() -> Vec<(String,Vec<u16>)> {
         })
         .collect();
     v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-    v.into_iter().filter_map(|x| apps.get(x.2).cloned()).collect()
+    v.into_iter().filter_map(|x|candidates.get(x.2).map(|a|(**a).clone())).collect()
 }
 
 fn results_dirty(revision:u64,painted:u64,query:&str,painted_query:&str)->bool {
@@ -1223,6 +1271,7 @@ pub fn close() {
     let h = FH.replace(null_mut());
     let from_top = MENU_ANCHOR.take().is_some();
     FLY.set(None);
+    clear_loose_exes();
     if h.is_null() {
         return;
     }
@@ -2383,7 +2432,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg==WM_NCDESTROY {release_paint_resources(hw);}
+    if msg==WM_NCDESTROY {release_paint_resources(hw);if FH.get()==hw{clear_loose_exes();}}
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
         return 0;
@@ -2558,6 +2607,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     PASS.set(None);
                 } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
                     QUERY.set(String::new()); // Esc clears the search first, the next one closes
+                    clear_loose_exes();
                     SCROLL.set(0);
                     SEL.set(0);
                 } else {
@@ -2617,7 +2667,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     });
                     SCROLL.set(0);
                     SEL.set(0);
-                    find_loose_exes(hw);
+                    find_loose_exes();
                 }
             }
             InvalidateRect(hw, null(), 0);
@@ -2828,5 +2878,23 @@ mod panel_resource_tests {
             assert!(PAINT_FONTS.with_borrow(|s|s.is_none()));
             ReleaseDC(null_mut(),screen);
         }
+    }
+}
+
+#[cfg(test)]
+mod loose_search_tests {
+    use super::*;
+    #[test]
+    fn obsolete_generation_cannot_publish_or_pollute_catalog() {
+        let mut state=LooseSearch::default();
+        state.reset("old".into());let old=state.generation;
+        state.reset("new".into());let new=state.generation;
+        assert!(!state.publish(old,vec![("Old".into(),vec![1])]));
+        assert!(state.results.is_empty());
+        assert!(state.publish(new,(0..30).map(|n|(format!("App {n}"),vec![n])).collect()));
+        assert_eq!(state.results.len(),LOOSE_LIMIT);
+        state.reset(String::new());
+        assert!(state.results.is_empty());
+        assert!(!state.publish(new,vec![("Late".into(),vec![2])]));
     }
 }
