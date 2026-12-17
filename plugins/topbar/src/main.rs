@@ -2037,6 +2037,14 @@ unsafe fn now_ms() -> u64 {
 /// Eased 0..1 hover value of one element: glides toward `on` (1) / off (0) instead of jumping. Sets BUSY while it moves,
 /// the painter then schedules another frame.
 unsafe fn hv(key: i32, on: bool) -> f32 {
+    ease(hover_progress(key, on))
+}
+
+unsafe fn dock_hover(key: i32, on: bool) -> f32 {
+    dock_ease(hover_progress(key, on))
+}
+
+unsafe fn hover_progress(key: i32, on: bool) -> f32 {
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
@@ -2049,7 +2057,66 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
     if v != target {
         BUSY.set(true);
     }
-    ease(v)
+    v
+}
+
+// Dock timing curve adapted from WacOS src/shell/anim.cpp at
+// 2beced5c913f58ae7740408b492933eace017de2 (MIT); bounded Rust solver.
+// MIT License
+// 
+// Copyright (c) 2026 renzyxx
+// 
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+// 
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+// 
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+fn dock_ease(t: f32) -> f32 {
+    if t <= 0.0 { return 0.0; }
+    if t >= 1.0 { return 1.0; }
+    // Solve x(u) = t for cubic-bezier(0.25, 0.1, 0.25, 1.0).
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let u = (lo + hi) * 0.5;
+        let v = 1.0 - u;
+        let x = 0.75 * v * v * u + 0.75 * v * u * u + u * u * u;
+        if x < t { lo = u; } else { hi = u; }
+    }
+    let u = (lo + hi) * 0.5;
+    let v = 1.0 - u;
+    (0.3 * v * v * u + 3.0 * v * u * u + u * u * u).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod dock_timing_tests {
+    use super::dock_ease;
+    #[test]
+    fn exact_endpoints_and_monotone_timing() {
+        assert_eq!(dock_ease(0.0), 0.0);
+        assert_eq!(dock_ease(1.0), 1.0);
+        let mut last = 0.0;
+        for i in 1..=1000 {
+            let v = dock_ease(i as f32 / 1000.0);
+            assert!(v >= last && v <= 1.0);
+            last = v;
+        }
+    }
+    #[test]
+    fn matches_standard_bezier_midpoint() {
+        assert!((dock_ease(0.5) - 0.8024).abs() < 0.0001);
+    }
 }
 
 /// Rounded highlight that fades in and out; `from` is the colour it sits on. A click also flashes it in the accent colour.
@@ -2764,7 +2831,8 @@ unsafe fn paint(hwnd: HWND) {
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
+            let th = if dock() { dock_hover(i as i32, hot == i as i32) } else { hv(i as i32, hot == i as i32) };
+            let (ta, tp) = (hv(2000 + i as i32, act), press_t(i as i32));
             if th > 0.01 || ta > 0.01 || tp > 0.0 {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
@@ -2793,7 +2861,7 @@ unsafe fn paint(hwnd: HWND) {
             // Smooth magnification is restricted to Dock, with the original button bounds unchanged.
             let (lift, zoom, room) = if dock() {
                 let neighbour = hot >= 0 && (hot - i as i32).abs() == 1;
-                let tn = hv(4000 + i as i32, neighbour);
+                let tn = dock_hover(4000 + i as i32, neighbour);
                 (sc(4), 0.28 * th + 0.12 * tn, sc(6))
             } else {
                 (sc(1), 0.0, sc(12))
