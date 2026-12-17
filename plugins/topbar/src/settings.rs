@@ -148,6 +148,11 @@ pub(crate) unsafe fn relook(moved: bool) {
 
 /// Bar transparency (the window is layered; 100 % = opaque).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+    if gpu_surface::is_live_window(hwnd){
+        if gpu_surface::live_eligible(){return;}
+        gpu_surface::disable_live(hwnd);
+        return;
+    }
     SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
 }
 

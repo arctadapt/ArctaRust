@@ -2211,6 +2211,7 @@ unsafe fn bar_step(hwnd: HWND) {
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(hwnd,null(),0);
     }
     let (px, py) = bar_pos();
     // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
@@ -2858,7 +2859,7 @@ unsafe fn take_frame(wdc:HDC,width:i32,height:i32,prefer_dib:bool)->Option<Frame
     drop(old);
     FrameBuffer::new(wdc,width,height,prefer_dib)
 }
-fn release_frame(){drop(FRAME.take());}
+fn release_frame(){gpu_surface::release_live();drop(FRAME.take());}
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
@@ -2992,6 +2993,7 @@ unsafe fn paint(hwnd: HWND) {
         return;
     }
     let frame=take_frame(wdc,cr.right,h,dock());
+    if frame.is_none(){gpu_surface::disable_live(hwnd);}
     // A failed allocation falls back to direct GDI paint, never a null DC.
     let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     let background=bg_layer(wdc,cr);
@@ -3160,9 +3162,11 @@ unsafe fn paint(hwnd: HWND) {
     }
 
     SelectObject(dc,of);
-    if let Some(frame)=frame {
-        BitBlt(wdc,0,0,cr.right,h,dc,0,0,SRCCOPY);
-        if IsWindowVisible(hwnd)!=0 {FRAME.set(Some(frame));}
+    if let Some(mut frame)=frame {
+        let visible=IsWindowVisible(hwnd)!=0;
+        let presented=visible && !FULLSCREEN.load(Relaxed) && gpu_surface::present_live(hwnd,&mut frame);
+        if !presented {BitBlt(wdc,0,0,cr.right,h,dc,0,0,SRCCOPY);}
+        if visible {FRAME.set(Some(frame));}
     }
     if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
         SetTimer(hwnd, 4, render_profile().frame_ms(), None); // next animation frame
@@ -4364,7 +4368,16 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        // Experimental per-session opt-in. Default startup and transparent
+        // Dock continue to use the original layered GDI window.
+        let gpu_requested=std::env::args().any(|a|a=="--gpu-dock") && gpu_surface::live_eligible();
+        let base_ex=WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
+        let mut hwnd=CreateWindowExW(base_ex|if gpu_requested{0}else{WS_EX_LAYERED},class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
+        if hwnd.is_null() && gpu_requested {
+            hwnd=CreateWindowExW(base_ex|WS_EX_LAYERED,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
+        }else if !hwnd.is_null() && gpu_requested {gpu_surface::register_live(hwnd);}
+        // Do not hide Explorer or reserve work area if our window failed.
+        if hwnd.is_null(){return;}
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });

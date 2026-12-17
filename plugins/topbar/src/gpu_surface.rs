@@ -1,5 +1,6 @@
 //! Experimental Direct3D 11 -> DXGI -> Direct2D -> DirectComposition path.
-//! Constructed by the opt-in test or isolated --gpu-preview. The live shell retains GDI.
+//! Default shell remains GDI. An explicitly selected opaque horizontal Dock
+//! may use the shared pixel presenter; errors revert to normal GDI.
 //! No window capture, injection, new service or changes to system configuration.
 #![allow(dead_code)]
 use windows::core::{Interface, Result, Error};
@@ -130,9 +131,9 @@ impl Gpu {
             CLSID_D2D1DisplacementMap,D2D1_DISPLACEMENTMAP_PROP_SCALE,
             D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,
             D2D1_CHANNEL_SELECTOR_R,D2D1_CHANNEL_SELECTOR_G,D2D1_PROPERTY_TYPE_FLOAT,D2D1_PROPERTY_TYPE_ENUM,
-            D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            D2D1_INTERPOLATION_MODE_LINEAR,
             ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,
-            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
+            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE,D2D1_COMPOSITE_MODE_SOURCE_OVER},
         };
         let (pitch,_)=frame_layout(w,h).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         let base=super::refraction::scene(w,h,0.0).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
@@ -782,6 +783,62 @@ impl PixelPresenter {
         gpu.write_region(&self.surface,self.width,self.height,Some(rect),pixels)
     }
 }
+// Only the primary, explicitly selected Dock may own this presenter.
+// Secondary bars and flyouts retain the original layered GDI backend.
+thread_local! {
+    static LIVE_HWND:std::cell::Cell<windows_sys::Win32::Foundation::HWND>=const{std::cell::Cell::new(std::ptr::null_mut())};
+    static LIVE:std::cell::RefCell<Option<(Sample,PixelPresenter)>>=const{std::cell::RefCell::new(None)};
+}
+fn live_policy(dock:bool,vertical:bool,opacity:u8,performance:bool)->bool{
+    dock && !vertical && opacity==100 && !performance
+}
+pub(super) fn live_eligible()->bool{
+    live_policy(super::dock(),super::vert(),winrust_common::style::bar_opacity() as u8,super::visual_profile()==super::VisualProfile::Performance)
+}
+pub(super) fn register_live(hwnd:windows_sys::Win32::Foundation::HWND){LIVE_HWND.set(hwnd);}
+pub(super) fn is_live_window(hwnd:windows_sys::Win32::Foundation::HWND)->bool{
+    !hwnd.is_null() && LIVE_HWND.get()==hwnd
+}
+pub(super) fn release_live(){drop(LIVE.take());}
+/// Disable GPU for this session on any error or incompatible settings.
+/// Keep the same HWND, input, geometry and normal taskbar recovery.
+pub(super) unsafe fn disable_live(hwnd:windows_sys::Win32::Foundation::HWND){
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if !is_live_window(hwnd){return;}
+    LIVE_HWND.set(std::ptr::null_mut());
+    release_live();
+    let style=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
+    SetWindowLongW(hwnd,GWL_EXSTYLE,(style|WS_EX_LAYERED) as i32);
+    SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    super::settings::apply_opacity(hwnd);
+}
+/// The live Dock's own, already-rendered DIB. No screen capture or
+/// foreign-window content. False means the caller must paint normally.
+pub(super) unsafe fn present_live(hwnd:windows_sys::Win32::Foundation::HWND,frame:&mut super::FrameBuffer)->bool{
+    if !is_live_window(hwnd){return false;}
+    if !live_eligible(){disable_live(hwnd);return false;}
+    let (w,h)=(frame.width as u32,frame.height as u32);
+    let Some(pixels)=frame.bgrx()else{disable_live(hwnd);return false;};
+    let mut current=LIVE.take();
+    let result=(||->Result<()>{
+        if let Some((sample,presenter))=current.as_mut(){
+            sample.gpu._d3d.GetDeviceRemovedReason()?;
+            let visual=sample.content.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?;
+            presenter.present(&sample.gpu,visual,w,h,pixels)?;
+        }else{
+            let gpu=Gpu::try_new()?;
+            let presenter=PixelPresenter::new(&gpu,w,h,pixels,true)?;
+            let sample=gpu.attach_surface(HWND(hwnd),presenter.surface.clone(),false)?;
+            current=Some((sample,presenter));
+        }
+        Ok(())
+    })();
+    if result.is_ok() && is_live_window(hwnd){LIVE.set(current);true}else{
+        drop(current);
+        disable_live(hwnd);
+        false
+    }
+}
 struct Sample {
     gpu: Gpu,
     target: IDCompositionTarget,
@@ -825,6 +882,14 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_policy_keeps_transparent_vertical_and_performance_on_gdi(){
+        assert!(live_policy(true,false,100,false));
+        assert!(!live_policy(true,false,94,false));
+        assert!(!live_policy(true,true,100,false));
+        assert!(!live_policy(true,false,100,true));
+        assert!(!live_policy(false,false,100,false));
+    }
     #[test]
     fn overlay_position_matches_tile_and_hides_outside_client() {
         let tiles=bridge_tiles();
