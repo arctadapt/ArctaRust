@@ -364,7 +364,7 @@ fn icon_sc(v: i32) -> i32 {
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if vert() { sc(60 + d) } else if dock() { sc(64 + d) } else { sc(BAR_H + d) }
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
@@ -1257,7 +1257,7 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
-    icon_sc(24)
+    icon_sc(if dock() { 40 } else { 24 })
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
@@ -2016,7 +2016,7 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
 }
 
 fn layout(w: i32) -> Layout {
-    let gap = sc(4);
+    let gap = sc(if dock() { 8 } else { 4 });
     let compact = dock() && menubar::active();
     let clock = (w - sc(6) - if compact { 0 } else { clock_w() }, w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
@@ -2028,7 +2028,7 @@ fn layout(w: i32) -> Layout {
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
+    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc((if dock() { 62 } else { 44 }) + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
@@ -2925,7 +2925,8 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
             let top=i*h/bands;
             let bottom=(i+1)*h/bands;
             let t=(i as f32+0.5)/bands as f32;
-            let c=winrust_common::visual_material::glass_body(p.bg,p.accent,t,profile.glass_detail());
+            // Neutral material instead of the Windows accent tint.
+            let c=winrust_common::visual_material::glass_body(p.bg,mix(p.bg,p.text,0.16),t,profile.glass_detail());
             fill(dc,RECT{left:0,top,right:cr.right,bottom},c,0);
         }
     } else if vert() {
@@ -2942,7 +2943,7 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
     }
     let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
-    if !vert() {
+    if !vert() && !dock() {
         fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
     }
     if !at_top() && !vert() && !dock() {
@@ -2962,7 +2963,7 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
             fill(dc, RECT { left, top: 1, right, bottom: 2 }, upper, 0);
             fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, lower, 0);
             if profile==VisualProfile::Aesthetic && h>=8 {
-                let material=winrust_common::visual_material::glass_body(p.bg,p.accent,0.0,1.0);
+                let material=winrust_common::visual_material::glass_body(p.bg,mix(p.bg,p.text,0.16),0.0,1.0);
                 let inner=winrust_common::visual_material::glass_inner_edge(material,upper,0.25);
                 fill(dc,RECT{left,top:2,right,bottom:3},inner,0);
             }
@@ -3027,7 +3028,7 @@ unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    let (top, bot) = if dock() {(sc(6),h-sc(6))}else{(sc(4),h-sc(4))};
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     let hot = HOT.get();
@@ -3044,11 +3045,29 @@ unsafe fn paint(hwnd: HWND) {
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
             let th = if dock() { dock_hover(i as i32, hot == i as i32) } else { hv(i as i32, hot == i as i32) };
             let (ta, tp) = (hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
+            if !dock() && (th > 0.01 || ta > 0.01 || tp > 0.0) {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+            }
+            if i == 0 && dock() {
+                // Original launcher grid, drawn inside the same Start hit target.
+                let side=(l.bw-sc(8)).min(sc(32)).min(bot-top-sc(8));
+                if side>=sc(12) {
+                    let cx=(r.left+r.right)/2;
+                    let cy=mid-sc(2)-(sc(3) as f32*th) as i32;
+                    let tile=RECT{left:cx-side/2,top:cy-side/2,right:cx-side/2+side,bottom:cy-side/2+side};
+                    fill(dc,tile,mix(pal().bg,pal().text,0.18+0.08*th),sc(10));
+                    let step=(side/4).max(1);
+                    let dot=(step/2).max(1);
+                    for dy in -1..=1 {for dx in -1..=1 {
+                        let x=cx+dx*step-dot/2;let y=cy+dy*step-dot/2;
+                        fill(dc,RECT{left:x,top:y,right:x+dot,bottom:y+dot},pal().text,dot);
+                    }}
+                    continue;
+                }
+                // On crowded layouts retain the original small Start glyph.
             }
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
@@ -3088,7 +3107,14 @@ unsafe fn paint(hwnd: HWND) {
                 let iy = (mid - isz / 2 - sc(2) - (lift as f32 * th) as i32).max(top);
                 DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
-            if !b.wins.is_empty() {
+            if dock() && !b.wins.is_empty() {
+                // A compact dot denotes a running app, independent of window count.
+                let d=sc(4).max(2).min(l.bw);
+                let cx=x+l.bw/2;
+                let py=bot-d;
+                let col=if act||att{pal().text}else{mix(pal().dim,pal().text,0.35)};
+                fill(dc,RECT{left:cx-d/2,top:py,right:cx-d/2+d,bottom:py+d},col,d);
+            } else if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
                 let py = bot - sc(4);
