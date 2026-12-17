@@ -2538,26 +2538,41 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
-/// Native minimization remains authoritative. The visual proxy owns only
-/// its own temporary window; it cannot delay or change a foreign window's state.
+/// Compute geometry only for a foreground window with a visible primary Dock.
+/// Native minimize/restore always happens independently of this feedback.
+unsafe fn dock_transition_plan(w:HWND)->Option<genie_overlay::Plan>{
+    let bar=BAR.load(Relaxed) as HWND;
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui()
+        ||bar.is_null()||IsWindowVisible(bar)==0||IsWindow(w)==0
+        ||GetForegroundWindow()!=w||IsIconic(w)!=0||IsWindowVisible(w)==0{return None;}
+    let mon=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if mon.is_null()||mon!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return None;}
+    let mut src:RECT=zeroed();
+    let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
+    if GetWindowRect(w,&mut src)==0{return None;}
+    min_rect(&mut target,bar);
+    genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
+}
+
 unsafe fn minimize(w:HWND){
     genie_overlay::stop();
-    let bar=BAR.load(Relaxed) as HWND;
-    let plan=if dock() && visual_profile()==VisualProfile::Aesthetic && animate_ui()
-        && !bar.is_null() && IsWindowVisible(bar)!=0 && GetForegroundWindow()==w
-        && MonitorFromWindow(w,MONITOR_DEFAULTTONULL)==MonitorFromWindow(bar,MONITOR_DEFAULTTONULL)
-        && IsIconic(w)==0 {
-        let mut src:RECT=zeroed();
-        let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
-        if GetWindowRect(w,&mut src)!=0 {
-            min_rect(&mut target,bar);
-            genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
-        }else{None}
-    }else{None};
+    let plan=dock_transition_plan(w);
     note_minimize(w);
     ShowWindow(w,SW_MINIMIZE);
     if IsIconic(w)!=0 {
-        if let Some(plan)=plan{genie_overlay::start(plan);}
+        if let Some(plan)=plan{genie_overlay::start(plan,genie_overlay::Direction::Minimize);}
+    }
+}
+
+// Restrict reverse feedback to explicit Dock actions; Alt+Tab, Mission
+// Control and all other callers retain the existing native bring path.
+unsafe fn bring_from_dock(w:HWND){
+    let was_iconic=IsIconic(w)!=0;
+    bring(w);
+    if was_iconic {
+        if let Some(plan)=dock_transition_plan(w){
+            genie_overlay::start(plan,genie_overlay::Direction::Restore);
+        }
     }
 }
 
@@ -3970,7 +3985,7 @@ unsafe fn win_num(n: usize) {
     if wins.len() == 1 && i.is_some() {
         minimize(w);
     } else {
-        bring(w);
+        bring_from_dock(w);
     }
 }
 
@@ -4098,7 +4113,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         minimize(fg);
                     } else {
-                        bring(w);
+                        bring_from_dock(w);
                     }
                 }
                 _ => {}

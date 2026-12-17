@@ -1,4 +1,4 @@
-//! Live minimize feedback using a synthetic shape, not a captured window.
+//! Live minimize/restore feedback using a synthetic shape, not captured pixels.
 //! Uses the existing MIT-attributed Genie geometry. Never reads window pixels,
 //! installs hooks, modifies foreign window state, or retains source handles.
 use super::*;
@@ -29,8 +29,23 @@ pub(super) fn plan(source:RECT,slot:RECT,width:i32,height:i32)->Option<Plan>{
         right:(r.right-host.left) as f32,bottom:(r.bottom-host.top) as f32};
     Some(Plan{host,source:local(source),slot:local(slot)})
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Direction{Minimize,Restore}
+impl Direction{
+    fn progress(self,elapsed:u64)->f32{
+        let eased=visual::dock_ease((elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0));
+        match self{Self::Minimize=>eased,Self::Restore=>1.0-eased}
+    }
+    // Native restored content stays visible. Fade the reverse proxy faster
+    // so it does not obscure the foreground app at the end.
+    fn opacity(self,elapsed:u64)->u8{
+        let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
+        let base=match self{Self::Minimize=>205.0,Self::Restore=>145.0};
+        (base*(1.0-t*t)).round() as u8
+    }
+}
 #[derive(Clone,Copy)]
-struct Transition{window:HWND,plan:Plan,began:u64}
+struct Transition{window:HWND,plan:Plan,began:u64,direction:Direction}
 thread_local!{
     static ACTIVE:Cell<Option<Transition>>=const{Cell::new(None)};
     static REGISTERED:Cell<bool>=const{Cell::new(false)};
@@ -43,7 +58,7 @@ pub(super) unsafe fn stop(){
     }
 }
 
-pub(super) unsafe fn start(plan:Plan){
+pub(super) unsafe fn start(plan:Plan,direction:Direction){
     stop();
     let class=wide("ArctaRustGenieProxy");
     let instance=GetModuleHandleW(null());
@@ -57,10 +72,10 @@ pub(super) unsafe fn start(plan:Plan){
         class.as_ptr(),null(),WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,
         null_mut(),null_mut(),instance,null());
     if window.is_null(){return;}
-    if SetLayeredWindowAttributes(window,KEY,205,LWA_COLORKEY|LWA_ALPHA)==0{
+    if SetLayeredWindowAttributes(window,KEY,direction.opacity(0),LWA_COLORKEY|LWA_ALPHA)==0{
         DestroyWindow(window);return;
     }
-    ACTIVE.set(Some(Transition{window,plan,began:now_ms()}));
+    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction}));
     if SetTimer(window,1,16,None)==0{stop();return;}
     InvalidateRect(window,null(),0);
     UpdateWindow(window);
@@ -80,7 +95,9 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_ERASEBKGND=>1,
         WM_TIMER if w==1=>{
             if let Some(t)=ACTIVE.get().filter(|t|t.window==h){
-                if now_ms().saturating_sub(t.began)>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                let elapsed=now_ms().saturating_sub(t.began);
+                if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                else if SetLayeredWindowAttributes(h,KEY,t.direction.opacity(elapsed),LWA_COLORKEY|LWA_ALPHA)==0{stop();}
                 else{InvalidateRect(h,null(),0);}
             }
             0
@@ -94,7 +111,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
                 solid(dc,rc,KEY);
                 if let Some(t)=ACTIVE.get().filter(|t|t.window==h){
                     let elapsed=now_ms().saturating_sub(t.began);
-                    let p=visual::dock_ease((elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0));
+                    let p=t.direction.progress(elapsed);
                     for i in 0..BANDS{
                         if let Some(b)=strip(t.plan.source,t.plan.slot,i,BANDS,p){
                             let r=RECT{left:(b.left.floor() as i32).clamp(0,rc.right),
@@ -110,7 +127,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             EndPaint(h,&ps);
             0
         }
-        WM_CLOSE=>{stop();0}
+        WM_CLOSE=>{if ACTIVE.get().is_some_and(|t|t.window==h){stop();}else{DestroyWindow(h);}0}
         WM_DESTROY=>{KillTimer(h,1);if ACTIVE.get().is_some_and(|t|t.window==h){ACTIVE.set(None);}0}
         _=>DefWindowProcW(h,msg,w,l),
     }
@@ -119,6 +136,21 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
 mod tests{
     use super::*;
     fn rect(left:i32,top:i32,right:i32,bottom:i32)->RECT{RECT{left,top,right,bottom}}
+    #[test]
+    fn directions_are_complementary_and_fade_to_zero(){
+        assert_eq!(Direction::Minimize.progress(0),0.0);
+        assert_eq!(Direction::Restore.progress(0),1.0);
+        assert_eq!(Direction::Minimize.progress(DURATION_MS),1.0);
+        assert_eq!(Direction::Restore.progress(DURATION_MS),0.0);
+        for d in [Direction::Minimize,Direction::Restore]{
+            assert_eq!(d.opacity(DURATION_MS),0);
+            assert!(d.opacity(0)>d.opacity(DURATION_MS/2));
+            assert_eq!(d.opacity(DURATION_MS+10),0);
+        }
+        for t in 0..=DURATION_MS{
+            assert!((Direction::Minimize.progress(t)+Direction::Restore.progress(t)-1.0).abs()<0.00001);
+        }
+    }
     #[test]
     fn plan_is_bounded_and_local(){
         let p=plan(rect(-8,-8,1608,908),rect(760,940,810,995),1600,1000).unwrap();
