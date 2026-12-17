@@ -163,12 +163,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
             let x = (lp & 0xffff) as i16 as i32;
-            match zones(rc.right, sc(68)).hit(x) {
-                Some(Action::Apps) => fly::toggle_click(fly::Kind::Start),
-                Some(Action::Search) => click(SEARCH, true, false),
+            let z = zones(rc.right, sc(68));
+            let anchor = |(left, right)| RECT { left, right, top: 0, bottom: rc.bottom };
+            match z.hit(x) {
+                Some(Action::Apps) => fly::toggle_from_menu(fly::Kind::Start, anchor(z.apps)),
+                Some(Action::Search) => {
+                    // Reuse the native search launcher, with an anchored Start fallback.
+                    if !open_launcher() { fly::toggle_from_menu(fly::Kind::Start, anchor(z.search)); }
+                }
                 Some(Action::Settings) => bar_settings(),
-                Some(Action::Controls) => fly::toggle_click(fly::Kind::Quick),
-                Some(Action::Calendar) => fly::toggle_click(fly::Kind::Cal),
+                Some(Action::Controls) => fly::toggle_from_menu(fly::Kind::Quick, anchor(z.controls)),
+                Some(Action::Calendar) => fly::toggle_from_menu(fly::Kind::Cal, anchor(z.calendar)),
                 None => {}
             }
             0

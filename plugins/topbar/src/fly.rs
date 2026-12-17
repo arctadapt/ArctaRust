@@ -133,6 +133,8 @@ thread_local! {
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
+    static MENU_ANCHOR: Cell<Option<RECT>> = const { Cell::new(None) };
+    static GHOST_FROM_TOP: Cell<bool> = const { Cell::new(false) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
@@ -1106,6 +1108,7 @@ pub fn context_menu(x: i32) {
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
+    let from_top = MENU_ANCHOR.take().is_some();
     FLY.set(None);
     if h.is_null() {
         return;
@@ -1113,6 +1116,7 @@ pub fn close() {
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
+        GHOST_FROM_TOP.set(from_top);
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
@@ -1143,7 +1147,7 @@ unsafe fn anim_step(hw: HWND) {
         // MIT WacOS panel-out exponential curve (see attribution in main.rs).
         let q = if dock() { if t >= 1.0 { 1.0 } else { 1.0 - 2.0_f32.powf(-10.0 * t) } } else { t * t };
         SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + slide_offset(q, sc(10), GHOST_FROM_TOP.get()), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
         }
@@ -1155,7 +1159,7 @@ unsafe fn anim_step(hw: HWND) {
         let p = if dock() { if quick { visual_bezier(t, 0.0, 0.0, 0.58, 1.0) } else { glass_panel_progress(age) } } else { 1.0 - (1.0 - t).powi(3) };
         SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
         let (x, y) = FIN.get();
-        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hw, null_mut(), x, y + slide_offset(1.0 - p, sc(14), MENU_ANCHOR.get().is_some()), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             KillTimer(hw, 3);
         }
@@ -1199,15 +1203,37 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let (w, h) = (sc(size(k).0), sc(size(k).1));
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    MENU_ANCHOR.set(None); // secondary monitor retains its own positioning path
     FIN.set((x, y));
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 pub fn toggle(k: Kind) {
+    toggle_at(k, None);
+}
+
+/// Top menu strip opens existing panels next to the clicked control.
+pub(super) fn toggle_from_menu(k: Kind, anchor: RECT) {
+    let (dk, t) = DEACT.replace((None, 0));
+    if dk == Some(k) && unsafe { now_ms() }.saturating_sub(t) < 400 { return; }
+    toggle_at(k, Some(anchor));
+}
+
+fn slide_offset(progress: f32, distance: i32, from_top: bool) -> i32 {
+    let delta = (progress.clamp(0.0, 1.0) * distance.max(0) as f32) as i32;
+    if from_top { -delta } else { delta }
+}
+
+fn menu_position(anchor: RECT, w: i32, screen_w: i32, gap: i32, start: bool) -> (i32, i32) {
+    let left = if start { anchor.left } else { anchor.right - w };
+    (left.clamp(gap, (screen_w - w - gap).max(gap)), anchor.bottom + gap)
+}
+
+fn toggle_at(k: Kind, anchor: Option<RECT>) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
-    if FLY.get() == Some(k) && unsafe { IsWindow(FH.get()) } != 0 {
+    if FLY.get() == Some(k) && MENU_ANCHOR.get().is_some() == anchor.is_some() && unsafe { IsWindow(FH.get()) } != 0 {
         return close();
     }
     // No debounce here: a Win press right after the panel closed (or while it is still fading out) must open it. The bar is
@@ -1255,7 +1281,10 @@ pub fn toggle(k: Kind) {
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        let (x, fy) = anchor.map(|a| menu_position(a, w, sw, sc(8), k == Kind::Start)).unwrap_or((x, fy));
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + slide_offset(1.0, sc(14), anchor.is_some()), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if hw.is_null() { return; }
+        MENU_ANCHOR.set(anchor);
         SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
@@ -1367,7 +1396,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             SetCapture(FH.get());
             slide(a, x, rect);
         }
-        Act::WifiMore => toggle(Kind::Wifi),
+        Act::WifiMore => toggle_at(Kind::Wifi, MENU_ANCHOR.get()),
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -2195,7 +2224,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (w, h) = (sc(size(k).0), sc(size(k).1));
                 // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
                 let (x, _) = FIN.get();
-                let y = pop_y(h);
+                let y = MENU_ANCHOR.get().map(|a| a.bottom + sc(8)).unwrap_or_else(|| pop_y(h));
                 FIN.set((x, y));
                 SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
@@ -2467,5 +2496,25 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod menu_anchor_tests {
+    use super::*;
+    #[test]
+    fn positions_start_left_and_controls_right() {
+        let r = RECT { left: 0, top: 0, right: 68, bottom: 28 };
+        assert_eq!(menu_position(r, 560, 1920, 8, true), (8, 36));
+        let r = RECT { left: 1512, top: 0, right: 1716, bottom: 28 };
+        assert_eq!(menu_position(r, 360, 1920, 8, false), (1356, 36));
+        let r = RECT { left: 1800, top: 0, right: 1920, bottom: 28 };
+        assert_eq!(menu_position(r, 330, 1920, 8, false), (1582, 36));
+    }
+    #[test]
+    fn slide_direction_and_endpoints() {
+        assert_eq!(slide_offset(1.0, 14, true), -14);
+        assert_eq!(slide_offset(1.0, 14, false), 14);
+        assert_eq!(slide_offset(0.0, 14, true), 0);
     }
 }
