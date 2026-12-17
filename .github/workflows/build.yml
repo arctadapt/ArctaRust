@@ -22,6 +22,64 @@ jobs:
       - name: Audit separately built Rust Search dependencies
         if: ${{ !cancelled() }}
         run: cargo audit --file plugins/rust-search/Cargo.lock
+  dependency-migration:
+    name: Evaluate patched crypto dependency candidate (no publication)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/next-gen-ui'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Resolve candidate manifests and lockfiles with Cargo
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifests = @('Cargo.toml', 'plugins/rust-search/Cargo.toml', 'tools/winrust-sign/Cargo.toml')
+          foreach ($manifest in $manifests) {
+            $path = Join-Path $PWD $manifest
+            $text = [IO.File]::ReadAllText($path)
+            $old = 'ed25519-dalek = "2.1.1"'
+            if (-not $text.Contains($old)) { throw "Unexpected crypto dependency in $manifest" }
+            [IO.File]::WriteAllText($path, $text.Replace($old, 'ed25519-dalek = "=3.0.0"'))
+          }
+          foreach ($manifest in @('Cargo.toml', 'plugins/rust-search/Cargo.toml')) {
+            cargo update --manifest-path $manifest -p ed25519-dalek
+            if ($LASTEXITCODE) { throw "Ed25519 migration failed: $manifest" }
+            cargo update --manifest-path $manifest -p curve25519-dalek --precise 5.1.0
+            if ($LASTEXITCODE) { throw "Curve25519 migration failed: $manifest" }
+            cargo update --manifest-path $manifest -p serde -p serde_core -p serde_derive -p pin-project-lite
+            if ($LASTEXITCODE) { throw "Withdrawn dependency update failed: $manifest" }
+          }
+          git diff --check
+          if ($LASTEXITCODE) { throw 'Invalid candidate diff' }
+          git diff --binary --output=dependency-migration.patch -- Cargo.toml Cargo.lock plugins/rust-search/Cargo.toml plugins/rust-search/Cargo.lock tools/winrust-sign/Cargo.toml
+          if ($LASTEXITCODE -or (Get-Item dependency-migration.patch).Length -eq 0) { throw 'Missing migration patch' }
+      - name: Retain dependency-only candidate patch for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ArctaRust-dependency-migration-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dependency-migration.patch
+          if-no-files-found: error
+          retention-days: 7
+      - name: Compile candidate from resolved lockfiles
+        shell: pwsh
+        run: |
+          & .\scripts\build-all.ps1
+      - name: Test candidate workspace
+        run: cargo test --locked --workspace
+      - name: Test candidate Rust Search
+        run: cargo test --locked
+        working-directory: plugins/rust-search
+      - name: Install pinned RustSec audit tool
+        if: ${{ !cancelled() }}
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit candidate workspace
+        if: ${{ !cancelled() }}
+        run: cargo audit --file Cargo.lock
+      - name: Audit candidate Rust Search
+        if: ${{ !cancelled() }}
+        run: cargo audit --file plugins/rust-search/Cargo.lock
   build:
     name: Build and test (security UNVERIFIED)
     runs-on: windows-latest
