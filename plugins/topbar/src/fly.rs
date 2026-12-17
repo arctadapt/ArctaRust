@@ -1551,9 +1551,7 @@ unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
     let light = style().light();
     if dock() {
         // Port of WacOS MIT clear tile material, preblended onto our existing GDI surface.
-        let bg = pal().bg;
-        let dark = (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384;
-        let tile = mix(base, rgb(255, 255, 255), if dark { 0.10 } else { 0.42 });
+        let tile = glass_tile_color(base, pal().bg);
         fill(dc, rc, glass_rim_color(base, 0.5, true), rad);
         fill(dc, inset(rc, 1), tile, (rad - 2).max(0));
         return;

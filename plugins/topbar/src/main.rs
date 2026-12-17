@@ -34,6 +34,8 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
+mod visual;
+use visual::{dock_ease, visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -2049,7 +2051,9 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
 }
 
 unsafe fn hover_progress(key: i32, on: bool) -> f32 {
-    let now = now_ms();
+    // Monotonic high-resolution clock, isolated from GetTickCount-based shell events.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
         let e = m.entry(key).or_insert((0.0, now));
@@ -2062,97 +2066,6 @@ unsafe fn hover_progress(key: i32, on: bool) -> f32 {
         BUSY.set(true);
     }
     v
-}
-
-// Dock timing curve adapted from WacOS src/shell/anim.cpp at
-// 2beced5c913f58ae7740408b492933eace017de2 (MIT); bounded Rust solver.
-// MIT License
-// 
-// Copyright (c) 2026 renzyxx
-// 
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-// 
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-// 
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
-fn dock_ease(t: f32) -> f32 {
-    visual_bezier(t, 0.25, 0.1, 0.25, 1.0)
-}
-
-// Port of the WacOS MIT animation curves, using bounded bisection.
-fn visual_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    if t <= 0.0 { return 0.0; }
-    if t >= 1.0 { return 1.0; }
-    // Solve x(u) = t for monotone x control points.
-    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
-    for _ in 0..16 {
-        let u = (lo + hi) * 0.5;
-        let v = 1.0 - u;
-        let x = 3.0 * x1 * v * v * u + 3.0 * x2 * v * u * u + u * u * u;
-        if x < t { lo = u; } else { hi = u; }
-    }
-    let u = (lo + hi) * 0.5;
-    let v = 1.0 - u;
-    (3.0 * y1 * v * v * u + 3.0 * y2 * v * u * u + u * u * u).clamp(0.0, 1.0)
-}
-
-// WacOS MIT src/shell/anim.cpp: fast panel fade, adapted to our existing
-// translation-only flyout. No extra surface or timer is required.
-fn glass_panel_progress(age_ms: f32) -> f32 {
-    visual_bezier((age_ms / 80.0).clamp(0.0, 1.0), 0.0, 0.0, 0.58, 1.0)
-}
-
-// WacOS MIT src/comum/vidro.h: clear glass ambient rim and opposite
-// specular highlights. Approximation for our cached GDI surface; not real blur.
-fn glass_rim_color(bg: u32, t: f32, upper: bool) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let dark = (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384;
-    let ambient = if dark { 0.24 } else { 0.42 };
-    let gain = if dark { 0.75 } else { 0.95 };
-    let specular = if upper { 0.42 * (1.0 - t) } else { 0.20 * t };
-    mix(bg, rgb(255, 255, 255), (ambient + gain * specular * 0.85_f32).min(1.0))
-}
-
-#[cfg(test)]
-mod dock_timing_tests {
-    use super::{dock_ease, glass_panel_progress, glass_rim_color, rgb};
-    #[test]
-    fn exact_endpoints_and_monotone_timing() {
-        assert_eq!(dock_ease(0.0), 0.0);
-        assert_eq!(dock_ease(1.0), 1.0);
-        let mut last = 0.0;
-        for i in 1..=1000 {
-            let v = dock_ease(i as f32 / 1000.0);
-            assert!(v >= last && v <= 1.0);
-            last = v;
-        }
-    }
-    #[test]
-    fn glass_panel_finishes_and_rim_has_opposite_highlights() {
-        assert_eq!(glass_panel_progress(-1.0), 0.0);
-        assert_eq!(glass_panel_progress(80.0), 1.0);
-        assert!(glass_panel_progress(40.0) > 0.5);
-        let bg = rgb(30, 30, 30);
-        let red = |c: u32| c & 255;
-        assert!(red(glass_rim_color(bg, 0.0, true)) > red(glass_rim_color(bg, 1.0, true)));
-        assert!(red(glass_rim_color(bg, 1.0, false)) > red(glass_rim_color(bg, 0.0, false)));
-    }
-    #[test]
-    fn matches_standard_bezier_midpoint() {
-        assert!((dock_ease(0.5) - 0.8024).abs() < 0.0001);
-    }
 }
 
 /// Rounded highlight that fades in and out; `from` is the colour it sits on. A click also flashes it in the accent colour.
@@ -2905,17 +2818,19 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
-            let base_size = icon_px().min(l.bw - sc(6));
-            // Smooth magnification is restricted to Dock, with the original button bounds unchanged.
+            // Smooth magnification is restricted to Dock; hit targets do not move.
             let (lift, zoom, room) = if dock() {
-                let neighbour = hot >= 0 && (hot - i as i32).abs() == 1;
-                let tn = dock_hover(4000 + i as i32, neighbour);
-                (sc(4), 0.28 * th + 0.12 * tn, sc(6))
+                let distance = if hot >= 0 { (hot - i as i32).abs() } else { i32::MAX };
+                let tn = dock_hover(4000 + i as i32, distance == 1);
+                let tf = dock_hover(6000 + i as i32, distance == 2);
+                (sc(4), dock_zoom(th, tn, tf), sc(6))
             } else {
                 (sc(1), 0.0, sc(12))
             };
+            let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
+            let base_size = if dock() { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
             let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
-            let isz = isz.min((bot - top - room).max(1)).min((l.bw - sc(6)).max(1)).max(1);
+            let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
                 let iy = (mid - isz / 2 - sc(2) - (lift as f32 * th) as i32).max(top);
                 DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
