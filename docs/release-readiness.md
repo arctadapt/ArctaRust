@@ -8,7 +8,7 @@
 - The native glass material and desktop-independent refraction reference are separate from live desktop refraction. GPU displacement and full-window Genie deformation are not production-qualified.
 - Keep the existing shell restoration and security-patch behavior. Do not run an unverified installer on a personal or production machine.
 - Both inherited publishing entry points (`scripts/release.ps1` and `scripts/publish.ps1`, including automatic invocations) are intentionally fail-closed stubs. Do not re-enable them or use them to publish ArctaRust. The QA workflow checks their PowerShell syntax and verifies that their only executable statement is the expected unconditional failure. The fork must have its own release identity, destination, version policy and update trust configuration. The upstream automatic update entry points are disabled in the current security patch; this is not a substitute for a secure, maintained fork-specific update path.
-- No antivirus scan, code signing verification, dependency advisory review or interactive Windows hardware validation is implied by the GitHub Actions QA workflow.
+- No antivirus scan, code signing verification or interactive Windows hardware validation is implied by the GitHub Actions QA workflow. A separate RustSec job checks the two lockfiles used by the shipped build; its result and advisory warnings require review.
 
 ## Release gates (all required for production)
 
@@ -26,6 +26,12 @@
 ## Verification notes
 
 The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, uses locked dependencies for the build and tests, records digests, and retains artifacts only for review. Digests establish byte identity, not authenticity or safety. Hardware smoke tests marked ignored are not executed by the normal unit-test job. The passive sampler in scripts/bench-shell.ps1 does not measure GPU utilization, frame rate, or presentation latency.
+
+## Batch 3B — preliminary source review
+
+- Elevated shortcut creation uses a fixed PowerShell command and passes shortcut path, target and arguments as child-process environment data, rather than interpolating them into script source. Validate literal paths and arguments in a disposable Windows test environment.
+- Dependency audit uses pinned cargo-audit 0.23.0 on the workspace and separately built Rust Search lockfiles. The excluded chrome-rs project is not built by the current payload script. Audit findings, licenses, non-Rust payload provenance and dependency trust remain subject to review.
+- External payload overrides and upstream update entry points remain disabled. The inherited installer requires administrator privileges; registry changes, service/task ownership, IPC, path permissions and rollback must still receive independent review. Do not infer binary safety from source review or a clean advisory scan.
 
 ## Known open items
 
