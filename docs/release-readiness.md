@@ -47,6 +47,12 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - The inherited topbar highest-privilege logon task and Rust Search SYSTEM boot tasks require a separate least-privilege and task ownership review. Do not expand their privileges or enable the upstream updater. Test task cleanup and restoration in isolated Windows, not on a personal machine.
 - New IPC and recovery changes require CI plus local authorized/unauthorized connection tests in a disposable Windows environment. No release approval is implied.
 
+## Batch 3B — dependency findings and privileged search containment
+
+- RustSec run 50115464107 reported RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 in both shipped lockfiles (patched range >=5.1.0), plus yanked-version warnings for pin-project-lite 0.2.18, serde, serde_core and serde_derive 1.0.229. See https://github.com/arctadapt/ArctaRust/actions/runs/50115464107 and https://rustsec.org/advisories/RUSTSEC-2026-0620. These remain release blockers. Review backend applicability, migrate dependent cryptographic crates and regenerate both lockfiles with Cargo; review the resulting diff, build, test signature compatibility and rerun RustSec. Do not suppress the advisory or manually invent lockfile checksums.
+- New Rust Search installs and updates are temporarily blocked before installer side effects; fresh default selections omit Rust Search. Direct privileged service startup and installation commands in the new search binary also fail closed. Uninstall remains available; existing installed binaries and tasks are not automatically changed by this source patch.
+- This containment is not a functional per-file authorization fix. Restore search functionality only after a reviewed least-privilege architecture and tests proving that results do not expose inaccessible filenames. Validate default selection, rejection without registry/task changes, and uninstall in an isolated Windows environment. The new commit's CI is required before marking implementation verified.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
