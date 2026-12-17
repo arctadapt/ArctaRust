@@ -406,7 +406,11 @@ unsafe fn tf_slide(e: f32) -> i32 {
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).
 unsafe fn tf_progress(n: i32) -> f32 {
     let age = now_ms().saturating_sub(TF_ANIM.get().0) as f32;
-    ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
+    if dock() {
+        glass_panel_progress(age - 25.0 * n as f32)
+    } else {
+        ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
+    }
 }
 
 unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2084,24 +2088,46 @@ unsafe fn hover_progress(key: i32, on: bool) -> f32 {
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 fn dock_ease(t: f32) -> f32 {
+    visual_bezier(t, 0.25, 0.1, 0.25, 1.0)
+}
+
+// Port of the WacOS MIT animation curves, using bounded bisection.
+fn visual_bezier(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     if t <= 0.0 { return 0.0; }
     if t >= 1.0 { return 1.0; }
-    // Solve x(u) = t for cubic-bezier(0.25, 0.1, 0.25, 1.0).
+    // Solve x(u) = t for monotone x control points.
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..16 {
         let u = (lo + hi) * 0.5;
         let v = 1.0 - u;
-        let x = 0.75 * v * v * u + 0.75 * v * u * u + u * u * u;
+        let x = 3.0 * x1 * v * v * u + 3.0 * x2 * v * u * u + u * u * u;
         if x < t { lo = u; } else { hi = u; }
     }
     let u = (lo + hi) * 0.5;
     let v = 1.0 - u;
-    (0.3 * v * v * u + 3.0 * v * u * u + u * u * u).clamp(0.0, 1.0)
+    (3.0 * y1 * v * v * u + 3.0 * y2 * v * u * u + u * u * u).clamp(0.0, 1.0)
+}
+
+// WacOS MIT src/shell/anim.cpp: fast panel fade, adapted to our existing
+// translation-only flyout. No extra surface or timer is required.
+fn glass_panel_progress(age_ms: f32) -> f32 {
+    visual_bezier((age_ms / 80.0).clamp(0.0, 1.0), 0.0, 0.0, 0.58, 1.0)
+}
+
+// WacOS MIT src/comum/vidro.h: clear glass ambient rim and opposite
+// specular highlights. Approximation for our cached GDI surface; not real blur.
+fn glass_rim_color(bg: u32, t: f32, upper: bool) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let dark = (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384;
+    let ambient = if dark { 0.24 } else { 0.42 };
+    let gain = if dark { 0.75 } else { 0.95 };
+    let specular = if upper { 0.42 * (1.0 - t) } else { 0.20 * t };
+    mix(bg, rgb(255, 255, 255), (ambient + gain * specular * 0.85_f32).min(1.0))
 }
 
 #[cfg(test)]
 mod dock_timing_tests {
-    use super::dock_ease;
+    use super::{dock_ease, glass_panel_progress, glass_rim_color, rgb};
     #[test]
     fn exact_endpoints_and_monotone_timing() {
         assert_eq!(dock_ease(0.0), 0.0);
@@ -2112,6 +2138,16 @@ mod dock_timing_tests {
             assert!(v >= last && v <= 1.0);
             last = v;
         }
+    }
+    #[test]
+    fn glass_panel_finishes_and_rim_has_opposite_highlights() {
+        assert_eq!(glass_panel_progress(-1.0), 0.0);
+        assert_eq!(glass_panel_progress(80.0), 1.0);
+        assert!(glass_panel_progress(40.0) > 0.5);
+        let bg = rgb(30, 30, 30);
+        let red = |c: u32| c & 255;
+        assert!(red(glass_rim_color(bg, 0.0, true)) > red(glass_rim_color(bg, 1.0, true)));
+        assert!(red(glass_rim_color(bg, 1.0, false)) > red(glass_rim_color(bg, 0.0, false)));
     }
     #[test]
     fn matches_standard_bezier_midpoint() {
@@ -2765,6 +2801,18 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     }
     if !at_top() && !vert() {
         fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+    }
+    // Glass rim is rendered only on background cache misses, not on every hover frame.
+    if dock() && !vert() && h > 4 && cr.right > 4 {
+        let width = cr.right;
+        let segments = width.min(48);
+        for i in 0..segments {
+            let left = i * width / segments;
+            let right = (i + 1) * width / segments;
+            let t = i as f32 / (segments - 1) as f32;
+            fill(dc, RECT { left, top: 1, right, bottom: 2 }, glass_rim_color(p.bg, t, true), 0);
+            fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, glass_rim_color(p.bg, t, false), 0);
+        }
     }
     dc
 }
