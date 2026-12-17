@@ -59,6 +59,13 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - The reviewed migration upgrades ed25519-dalek to 3.0.0 and curve25519-dalek to 5.1.0, updates withdrawn dependencies and retains the Cargo-generated lockfile changes. A separate fixed-signature regression fixture is present in the development branch.
 - Integrating the candidate does not certify the installer or approve distribution. Require a fresh build, unit tests and RustSec results for the integrated commit, plus the outstanding security and hardware gates. Remove the temporary migration job after integration; normal locked QA and RustSec checks remain mandatory.
 
+## Batch 3B — installer identity containment
+
+- The elevated launcher clears an inherited target SID before startup. Install, uninstall and rollback now require successful session detection; a failed probe must not redirect per-user removal to the elevated administrator account.
+- This deliberately blocks recovery through the ordinary uninstall path when the signed-in session cannot be resolved. A separately reviewed machine-only recovery path is still needed. Shell process identity fallback, multiple-session handling and child-process identity propagation require Windows runtime tests.
+- The shortcut builder explicitly converts empty arguments to a string. Test empty arguments, Unicode paths and non-empty literal arguments in isolated Windows.
+- Privileged filesystem paths still require trusted Windows folder resolution, ACL and reparse-point validation. No privilege expansion, release or automatic updater activation is authorized by these changes.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
