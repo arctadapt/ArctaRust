@@ -792,6 +792,59 @@ mod preview_profile_tests{
     }
 }
 
+// Bounded in-memory diagnostics for this private window. No telemetry,
+// file output, desktop sampling, or additional periodic timer.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct PreviewMetrics{
+    updates:u64,
+    elapsed_us:u64,
+    max_us:u64,
+    ticks:u64,
+    rebuilds:u64,
+    cache_hits:u64,
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct PreviewRates{updates:u64,ticks:u64,rebuilds:u64}
+impl PreviewMetrics{
+    fn record_update(&mut self,elapsed:std::time::Duration){
+        let us=elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.updates=self.updates.saturating_add(1);
+        self.elapsed_us=self.elapsed_us.saturating_add(us);
+        self.max_us=self.max_us.max(us);
+    }
+    fn mean_us(self)->u64{self.elapsed_us.checked_div(self.updates).unwrap_or(0)}
+    fn rates(self,previous:Self,interval:std::time::Duration)->PreviewRates{
+        let millis=interval.as_millis().max(1);
+        let rate=|a:u64,b:u64|((a.saturating_sub(b) as u128*1000)/millis).min(u64::MAX as u128) as u64;
+        PreviewRates{updates:rate(self.updates,previous.updates),ticks:rate(self.ticks,previous.ticks),rebuilds:rate(self.rebuilds,previous.rebuilds)}
+    }
+}
+#[cfg(test)]
+mod preview_metrics_tests{
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn tracks_wall_time_and_interval_rates(){
+        let mut m=PreviewMetrics::default();
+        assert_eq!(m.mean_us(),0);
+        m.record_update(Duration::from_micros(100));
+        m.record_update(Duration::from_micros(300));
+        m.ticks=6;m.rebuilds=1;
+        assert_eq!(m.mean_us(),200);
+        assert_eq!(m.max_us,300);
+        assert_eq!(m.rates(PreviewMetrics::default(),Duration::from_millis(500)),PreviewRates{updates:4,ticks:12,rebuilds:2});
+        assert_eq!(m.rates(m,Duration::from_secs(1)),PreviewRates::default());
+    }
+    #[test]
+    fn counters_are_saturating_and_reset_safe(){
+        let mut m=PreviewMetrics{updates:u64::MAX,elapsed_us:u64::MAX,..Default::default()};
+        m.record_update(Duration::from_secs(1));
+        assert_eq!(m.updates,u64::MAX);
+        assert_eq!(m.elapsed_us,u64::MAX);
+        assert_eq!(PreviewMetrics::default().rates(m,Duration::ZERO),PreviewRates::default());
+    }
+}
+
 struct PresenterHarness {
     frame:Option<super::FrameBuffer>,
     backend:Option<(Sample,PixelPresenter)>,
@@ -802,16 +855,22 @@ struct PresenterHarness {
     last_tick:std::time::Instant,
     animating:bool,
     totals:UploadTotals,
+    metrics:PreviewMetrics,
+    last_metrics:PreviewMetrics,
+    rates:PreviewRates,
+    sample_at:std::time::Instant,
+    last_title:String,
     profile:PreviewProfile,
     controls:PreviewControls,
     dirty:bool,
     glass_cache:Option<Vec<u8>>,
 }
 impl PresenterHarness {
-    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),profile:if glass{PreviewProfile::Aesthetic}else{PreviewProfile::Balanced},controls:PreviewControls::default(),dirty:true,glass_cache:None}}
+    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),metrics:PreviewMetrics::default(),last_metrics:PreviewMetrics::default(),rates:PreviewRates::default(),sample_at:std::time::Instant::now(),last_title:String::new(),profile:if glass{PreviewProfile::Aesthetic}else{PreviewProfile::Balanced},controls:PreviewControls::default(),dirty:true,glass_cache:None}}
     fn set_profile(&mut self,profile:PreviewProfile)->bool{
         if self.profile==profile{return false;}
         self.profile=profile;
+        self.reset_metrics();
         self.frame=None;
         self.glass_cache=None;
         self.motion=[super::visual::Spring::default();6];
@@ -819,6 +878,19 @@ impl PresenterHarness {
         self.animating=false;
         if !profile.gpu(){self.backend=None;}
         true
+    }
+    fn reset_metrics(&mut self){
+        self.metrics=PreviewMetrics::default();
+        self.last_metrics=self.metrics;
+        self.rates=PreviewRates::default();
+        self.totals=UploadTotals::default();
+        self.sample_at=std::time::Instant::now();
+    }
+    fn sample_metrics(&mut self){
+        let now=std::time::Instant::now();
+        self.rates=self.metrics.rates(self.last_metrics,now.duration_since(self.sample_at));
+        self.last_metrics=self.metrics;
+        self.sample_at=now;
     }
     fn control(&mut self,action:PreviewControl)->bool{
         let previous_glass=self.controls.glass(self.profile);
@@ -848,6 +920,7 @@ impl PresenterHarness {
         std::array::from_fn(|i|(self.motion[i].value()*100.0).round() as u8)
     }
     fn tick(&mut self)->(bool,bool){
+        self.metrics.ticks=self.metrics.ticks.saturating_add(1);
         let now=std::time::Instant::now();
         let dt=now.duration_since(self.last_tick).as_secs_f32();
         self.last_tick=now;
@@ -876,6 +949,7 @@ impl PresenterHarness {
         let controls=self.controls;
         let changed=resized || self.dirty || self.painted_motion!=levels;
         if changed {
+            self.metrics.rebuilds=self.metrics.rebuilds.saturating_add(1);
             self.dirty=false;
             self.painted_motion=levels;
             let background=self.glass_cache.as_ref();
@@ -887,6 +961,8 @@ impl PresenterHarness {
                 self.frame=None;
                 self.fallback();
             }
+        }else{
+            self.metrics.cache_hits=self.metrics.cache_hits.saturating_add(1);
         }
         if self.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
             self.fallback();
@@ -924,15 +1000,21 @@ pub(super) fn presenter_preview(glass:bool){
     thread_local!{
         static HARNESS:RefCell<Option<PresenterHarness>>=const{RefCell::new(None)};
     }
-    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool,totals:UploadTotals,profile:PreviewProfile){
-        let backend=if gpu{"GPU"}else{"GDI"};
-        let name=format!("ArctaRust | {} | {} | {} KiB | 1/2/3: profile, F: GDI",profile.name(),backend,totals.bytes/1024);
-        let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
-        unsafe{SetWindowTextW(h,text.as_ptr());}
-    }
     fn refresh_title(h:HWND){
-        let info=HARNESS.with_borrow(|slot|slot.as_ref().map(|state|(state.backend.is_some(),state.totals,state.profile)));
-        if let Some((gpu,totals,profile))=info{title(h,gpu,totals,profile);}
+        let next=HARNESS.with_borrow_mut(|slot|{
+            let state=slot.as_mut()?;
+            let backend=if state.backend.is_some(){"GPU"}else{"GDI"};
+            let name=format!("ArctaRust | {} {} | {}/s update, {}/s tick, {}/s rebuild | {:.2}/{:.2} ms avg/max | {} KiB | R reset",
+                state.profile.name(),backend,state.rates.updates,state.rates.ticks,state.rates.rebuilds,
+                state.metrics.mean_us() as f64/1000.0,state.metrics.max_us as f64/1000.0,state.totals.bytes/1024);
+            if state.last_title==name{return None;}
+            state.last_title=name.clone();
+            Some(name)
+        });
+        if let Some(name)=next{
+            let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
+            unsafe{SetWindowTextW(h,text.as_ptr());}
+        }
     }
     // Only the private preview HWND gets animation ticks. The one-second
     // health timer remains independent; no frame timer runs once settled.
@@ -984,16 +1066,15 @@ pub(super) fn presenter_preview(glass:bool){
                 let state=HARNESS.take();
                 if let Some(mut state)=state{
                     let was_gpu=state.backend.is_some();
-                    let before=state.totals;
                     if !dc.is_null() && rc.right>0 && rc.bottom>0{
+                        let began=std::time::Instant::now();
                         state.update(h,dc,rc.right,rc.bottom);
+                        state.metrics.record_update(began.elapsed());
                     }
                     let gpu=state.backend.is_some();
-                    let totals=state.totals;
-                    let profile=state.profile;
                     EndPaint(h,&ps);
                     HARNESS.set(Some(state));
-                    if was_gpu!=gpu || before!=totals {title(h,gpu,totals,profile);}
+                    if was_gpu!=gpu {refresh_title(h);}
                 }else{EndPaint(h,&ps);}
                 0
             }
@@ -1015,7 +1096,9 @@ pub(super) fn presenter_preview(glass:bool){
                         state.fallback();true
                     }else{false}
                 });
-                if failed{InvalidateRect(h,null(),0);refresh_title(h);}
+                if failed{InvalidateRect(h,null(),0);}
+                HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.sample_metrics();}});
+                refresh_title(h);
                 0
             }
             WM_TIMER if w==2=>{
@@ -1036,6 +1119,10 @@ pub(super) fn presenter_preview(glass:bool){
             WM_KEYDOWN if PreviewProfile::from_key(w).is_some()=>{
                 apply_profile(h,PreviewProfile::from_key(w).unwrap());
                 0
+            }
+            WM_KEYDOWN if w==0x52=>{
+                HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.reset_metrics();}});
+                refresh_title(h);0
             }
             WM_KEYDOWN if w==0x43=>{apply_control(h,PreviewControl::Panel);0}
             WM_KEYDOWN if w==0x46=>{
@@ -1060,7 +1147,7 @@ pub(super) fn presenter_preview(glass:bool){
         let wc=WNDCLASSW{lpfnWndProc:Some(proc),hInstance:hi,hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
         if RegisterClassW(&wc)==0{return;}
         let h=CreateWindowExW(WS_EX_TOOLWINDOW,class.as_ptr(),class.as_ptr(),
-            WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,CW_USEDEFAULT,CW_USEDEFAULT,560,180,
+            WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,CW_USEDEFAULT,CW_USEDEFAULT,900,220,
             null_mut(),null_mut(),hi,null());
         if h.is_null(){return;}
         HARNESS.set(Some(PresenterHarness::new(glass)));
