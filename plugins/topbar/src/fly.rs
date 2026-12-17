@@ -110,6 +110,33 @@ static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start m
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 const ROWS: usize = 10;
+const GRID_COLS: usize = 5;
+const GRID_ROWS: usize = 4;
+fn launchpad() -> bool { dock() }
+fn visible_apps(grid: bool) -> usize { if grid { GRID_COLS * GRID_ROWS } else { ROWS } }
+
+// Geometry shared by painting and hit testing, in logical pixels.
+fn app_bounds(w: i32, top: i32, i: usize, grid: bool) -> (i32,i32,i32,i32) {
+    if !grid { return (12,top+40*i as i32,w-12,top+40*(i as i32+1)); }
+    let col=(i%GRID_COLS) as i32;
+    let row=(i/GRID_COLS) as i32;
+    let l=16+col*(w-32)/GRID_COLS as i32;
+    let right=16+(col+1)*(w-32)/GRID_COLS as i32;
+    (l+3,top+row*96+3,right-3,top+(row+1)*96-3)
+}
+
+fn selection_step(current: usize, count: usize, key: u16, grid: bool) -> usize {
+    let step=if grid { GRID_COLS } else { 1 };
+    let current=current.min(count.saturating_sub(1));
+    match key {
+        VK_UP => current.saturating_sub(step),
+        VK_DOWN => (current+step).min(count.saturating_sub(1)),
+        VK_LEFT => current.saturating_sub(1),
+        VK_RIGHT => (current+1).min(count.saturating_sub(1)),
+        _ => current,
+    }
+}
+
 /// The app list starts under the store banner, or in its place (#352).
 fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
 
@@ -956,8 +983,14 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         }
         Kind::Start => {
             let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
+            let grid=launchpad();
+            let capacity=visible_apps(grid);
+            let s = SCROLL.get().min(f.len().saturating_sub(capacity));
+            SCROLL.set(s);
+            let mut v: Vec<_> = (0..capacity).filter(|i| s + i < f.len()).map(|i| {
+                let (l,t,rr,b)=app_bounds(w,list_y(),i,grid);
+                (r(l,t,rr,b), Act::App(s+i))
+            }).collect();
             if crate::opt(crate::Opt::NoStore) == 0 {
                 v.push((r(20, 66, w - 20, 118), Act::Store));
             }
@@ -2106,6 +2139,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
             }
             let rs = rects(k);
+            let grid=launchpad();
             let apps = APPS.lock().unwrap();
             for (rc, a) in &rs {
                 match *a {
@@ -2118,6 +2152,28 @@ unsafe fn paint(hw: HWND, k: Kind) {
                             if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                         });
                         let sel = i == SEL.get(); // what Enter opens
+                        if grid {
+                            let base=if sel {winrust_common::visual_material::selection(pal().bg,pal().accent)} else {pal().bg};
+                            if pulse>0.0 { BUSY.set(true); }
+                            if sel || pulse>0.0 { fill(dc,*rc,mix(base,pal().accent,0.45*pulse),sc(14)); }
+                            g(*a,*rc,base,mix(base,pal().text,0.09),sc(14));
+                            let cx=(rc.left+rc.right)/2;
+                            let icon=ICONS.with_borrow_mut(|m| *m.entry(app.1.clone()).or_insert_with(|| {
+                                let target=lnk_target(&app.1); lnk_icon(&app.1,&target)
+                            }));
+                            let sz=sc(44).min((rc.right-rc.left-sc(12)).max(1));
+                            let iy=rc.top+sc(10);
+                            if wstr(&app.1).starts_with(GROUP) || icon.is_null() {
+                                SelectObject(dc,f_title);
+                                text(dc,if wstr(&app.1).starts_with(GROUP) {"\u{E8B7}"} else {"\u{25A0}"},RECT {left:cx-sz/2,top:iy,right:cx+sz/2,bottom:iy+sz},pal().accent,DT_CENTER);
+                            } else {
+                                DrawIconEx(dc,cx-sz/2,iy,icon,sz,sz,0,null_mut(),DI_NORMAL);
+                            }
+                            SelectObject(dc,f_small);
+                            text(dc,&app.0,RECT {left:rc.left+sc(4),top:rc.top+sc(59),right:rc.right-sc(4),bottom:rc.bottom-sc(3)},pal().text,DT_CENTER);
+                            SelectObject(dc,f_txt);
+                            continue;
+                        }
                         if pulse > 0.0 || sel {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
@@ -2163,6 +2219,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
                 3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
                 _ if !note.is_empty() => note,
+                _ if grid => format!("Launchpad  ·  {} / {}", (SCROLL.get()+visible_apps(true)).min(f.len()), f.len()),
                 _ => std::env::var("USERNAME").unwrap_or_default(),
             };
             text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
@@ -2321,18 +2378,27 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start => {
+                    let grid=launchpad();
+                    let step=if grid {GRID_COLS} else {2};
+                    let n=filtered().len();
+                    let capacity=visible_apps(grid);
+                    let offset=if up {SCROLL.get().saturating_sub(step)} else {(SCROLL.get()+step).min(n.saturating_sub(capacity))};
+                    SCROLL.set(offset);
+                    if grid && n>0 { SEL.set(SEL.get().clamp(offset,(offset+capacity-1).min(n-1))); }
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize || (launchpad() && (wp == VK_LEFT as usize || wp == VK_RIGHT as usize))) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
             let n = filtered().len();
             if n > 0 {
-                let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
+                let grid=launchpad();
+                let s=selection_step(SEL.get(),n,wp as u16,grid);
                 SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(visible_apps(grid))));
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -2523,5 +2589,30 @@ mod menu_anchor_tests {
         assert_eq!(slide_offset(1.0, 14, true), -14);
         assert_eq!(slide_offset(1.0, 14, false), 14);
         assert_eq!(slide_offset(0.0, 14, true), 0);
+    }
+}
+
+#[cfg(test)]
+mod launchpad_tests {
+    use super::*;
+    #[test]
+    fn grid_cells_stay_inside_content_and_are_disjoint() {
+        for top in [66,128] {
+            let cells:Vec<_>=(0..visible_apps(true)).map(|i| app_bounds(560,top,i,true)).collect();
+            assert_eq!(cells.len(),20);
+            for (i,&(l,t,r,b)) in cells.iter().enumerate() {
+                assert!(l>=16 && r<=544 && t>=top && b<588 && r>l && b>t);
+                for &(x,y,xx,yy) in cells.iter().skip(i+1) { assert!(r<=x || xx<=l || b<=y || yy<=t); }
+            }
+        }
+        assert_eq!(app_bounds(560,128,0,false),(12,128,548,168));
+    }
+    #[test]
+    fn keyboard_moves_by_column_or_row() {
+        assert_eq!(selection_step(2,30,VK_DOWN,true),7);
+        assert_eq!(selection_step(7,30,VK_UP,true),2);
+        assert_eq!(selection_step(7,30,VK_RIGHT,true),8);
+        assert_eq!(selection_step(29,30,VK_DOWN,true),29);
+        assert_eq!(selection_step(2,30,VK_DOWN,false),3);
     }
 }
