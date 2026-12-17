@@ -36,33 +36,9 @@ pub(crate) fn has_wsearch() -> bool {
 }
 
 pub(crate) fn install() -> Result<(), String> {
-    let j = journal()?; // before anything changes: a failed install is rolled back from it
-    with_payload(&["rs.exe", "rs-launcher.exe"], |src| {
-        run(src.join("rs.exe").to_str().unwrap(), &["--install"])?; // copies itself to Program Files, registers boot tasks
-        let dst = prog_dir().join("rs-launcher.exe"); // must live somewhere stable: --autostart registers its own path
-        let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
-        put(&src.join("rs-launcher.exe"), &dst)?;
-        if logon_task("rs-launcher", &dst) {
-            let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"]);
-        } else {
-            run(dst.to_str().unwrap(), &["--autostart"])?; // fallback: Run key
-        }
-        // with the desktop user's normal token (launch::program): started from here it would inherit admin rights, and
-        // every file opened from search would run elevated too.
-        let _ = winrust_common::launch::program(&dst.to_string_lossy());
-        if has_wsearch() {
-            j.set_svc("WSearch", "disabled")?;
-            let _ = run("sc.exe", &["stop", "WSearch"]);
-        } else {
-            WARN.lock().unwrap().push(t!("службы Windows Search (WSearch) нет в этой системе: шаг пропущен", "the Windows Search service (WSearch) does not exist on this system: step skipped", ja: "Windows Search サービス (WSearch) がこのシステムに存在しません: 手順をスキップしました", pt: "o serviço Pesquisa do Windows (WSearch) não existe neste sistema: etapa ignorada", zh: "此系统上不存在 Windows Search 服务（WSearch）：已跳过该步骤").into());
-        }
-        // SearchHost.exe (the Start/Win+S search UI) is not a service, so it gets the same IFEO trick as taskmgr: Windows runs `cmd /c exit` instead.
-        j.set_reg(SH_KEY, "Debugger", "REG_SZ", "cmd.exe /c exit")?;
-        let _ = run("taskkill", &["/f", "/im", "SearchHost.exe"]);
-        // cosmetic, and UCPD may deny it (#299)
-        soft("SearchboxTaskbarMode", j.set_reg(SB_KEY, "SearchboxTaskbarMode", "REG_DWORD", "0"));
-        Ok(())
-    })
+    // Fail before writing a journal, registering tasks, or changing Windows Search.
+    // The inherited privileged index does not enforce per-file access rights.
+    Err("Rust Search installation is temporarily disabled pending file-access authorization review.".into())
 }
 
 pub(crate) fn uninstall() -> Result<(), String> {
