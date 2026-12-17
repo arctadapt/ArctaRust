@@ -271,32 +271,32 @@ pub(super) fn frame_layout(width:u32,height:u32)->Option<(u32,usize)>{
     (len<=16*1024*1024).then_some((pitch,len))
 }
 
+/// Draw only synthetic content into a caller-owned surface.
+unsafe fn paint_test_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32)->bool {
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    if frame_layout(width,height).is_none() || dc.is_null(){return false;}
+    let paint=|r:RECT,c:u32|->bool{
+        let brush=CreateSolidBrush(c);
+        if brush.is_null(){return false;}
+        let ok=FillRect(dc,&r,brush)!=0;
+        DeleteObject(brush);
+        ok
+    };
+    let mut ok=paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
+    for (i,[x,y,w,h]) in preview_tiles(width,height).into_iter().enumerate(){
+        let [l,t,r,b]=[x as i32,y as i32,(x+w) as i32,(y+h) as i32];
+        ok &= paint(RECT{left:l,top:t,right:r,bottom:b},[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i]);
+        ok &= paint(RECT{left:l+5,top:t+5,right:r-5,bottom:t+9},0xffffff);
+    }
+    ok
+}
+
 /// Paint a private DIB, never read the desktop or a foreign window.
 fn gdi_test_frame(width:u32,height:u32)->Option<Vec<u8>>{
-    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
-    use std::ptr::null_mut;
     frame_layout(width,height)?;
-    unsafe {
-        // Exercise the same RAII buffer as the live Dock without reading any
-        // external window, enumerating applications or changing shell state.
-        let mut frame=super::FrameBuffer::new(null_mut(),width as i32,height as i32,true)?;
-        let dc=frame.dc;
-        // The complete frame is initialized; the color channels are all
-        // opaque when uploaded (alpha ignored by Direct2D).
-        let paint=|r:RECT,c:u32|->bool{
-            let brush=CreateSolidBrush(c);
-            if brush.is_null(){return false;}
-            let ok=FillRect(dc,&r,brush)!=0;
-            DeleteObject(brush);
-            ok
-        };
-        let mut ok=paint(RECT {left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
-        for (i,[x,y,w,h]) in preview_tiles(width,height).into_iter().enumerate(){
-            let [l,t,r,b]=[x as i32,y as i32,(x+w) as i32,(y+h) as i32];
-            ok &= paint(RECT {left:l,top:t,right:r,bottom:b},[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade][i]);
-            ok &= paint(RECT {left:l+5,top:t+5,right:r-5,bottom:t+9},0xffffff);
-        }
-        if !ok{return None;}
+    unsafe{
+        let mut frame=super::FrameBuffer::new(std::ptr::null_mut(),width as i32,height as i32,true)?;
+        if !paint_test_tiles(frame.dc,width,height){return None;}
         frame.bgrx().map(|pixels|pixels.to_vec())
     }
 }
@@ -387,6 +387,146 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool) {
             }
         }
         DestroyWindow(h);
+    }
+}
+
+// Isolated, resizable presenter harness. The normal redirected HWND allows
+// GDI to draw when its private composition target has been detached.
+struct PresenterHarness {
+    frame:Option<super::FrameBuffer>,
+    backend:Option<(Sample,PixelPresenter)>,
+    try_gpu:bool,
+}
+impl PresenterHarness {
+    fn new()->Self{Self{frame:None,backend:None,try_gpu:true}}
+    fn fallback(&mut self){
+        self.backend=None;
+        self.try_gpu=false;
+    }
+    unsafe fn update(&mut self,hw:windows_sys::Win32::Foundation::HWND,dc:windows_sys::Win32::Graphics::Gdi::HDC,w:i32,h:i32){
+        use windows_sys::Win32::Graphics::Gdi::*;
+        if frame_layout(w as u32,h as u32).is_none(){self.fallback();self.frame=None;return;}
+        let resized=!self.frame.as_ref().is_some_and(|f|f.matches(w,h,true));
+        if resized {
+            self.frame=None;
+            self.frame=super::FrameBuffer::new(dc,w,h,true);
+            if !self.frame.as_ref().is_some_and(|f|paint_test_tiles(f.dc,w as u32,h as u32)){
+                self.frame=None;
+                self.fallback();
+            }
+        }
+        if self.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
+            self.fallback();
+        }
+        if self.try_gpu && (resized || self.backend.is_none()) {
+            let result=(||->Result<()>{
+                let pixels=self.frame.as_mut().and_then(|f|f.bgrx()).ok_or_else(||Error::from_hresult(E_FAIL))?;
+                if let Some((sample,presenter))=self.backend.as_mut(){
+                    let visual=sample.content.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?;
+                    presenter.present(&sample.gpu,visual,w as u32,h as u32,pixels)?;
+                }else{
+                    let gpu=Gpu::try_new()?;
+                    let presenter=PixelPresenter::new(&gpu,w as u32,h as u32,pixels)?;
+                    let sample=gpu.attach_surface(HWND(hw),presenter.surface.clone(),false)?;
+                    self.backend=Some((sample,presenter));
+                }
+                Ok(())
+            })();
+            if result.is_err(){self.fallback();}
+        }
+        // Only the private GDI content is rendered on fallback. No foreign
+        // HWND or shell state is accessed. A failed allocation draws directly.
+        if self.backend.is_none(){
+            if let Some(frame)=self.frame.as_ref(){
+                if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
+            }
+            let _=paint_test_tiles(dc,w as u32,h as u32);
+        }
+    }
+}
+
+pub(super) fn presenter_preview(){
+    use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
+    use std::{cell::RefCell,ptr::{null,null_mut}};
+    thread_local!{
+        static HARNESS:RefCell<Option<PresenterHarness>>=const{RefCell::new(None)};
+    }
+    fn title(h:windows_sys::Win32::Foundation::HWND,gpu:bool){
+        let name=if gpu{"ArctaRust Presenter | GPU | F: GDI fallback"}else{"ArctaRust Presenter | GDI fallback"};
+        let text:Vec<u16>=name.encode_utf16().chain([0]).collect();
+        unsafe{SetWindowTextW(h,text.as_ptr());}
+    }
+    unsafe extern "system" fn proc(h:windows_sys::Win32::Foundation::HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
+        match msg{
+            WM_GETMINMAXINFO=>{
+                let info=&mut *(l as *mut MINMAXINFO);
+                info.ptMinTrackSize=windows_sys::Win32::Foundation::POINT{x:340,y:120};
+                info.ptMaxTrackSize=windows_sys::Win32::Foundation::POINT{x:1600,y:400};
+                0
+            }
+            WM_SIZE=>{InvalidateRect(h,null(),0);0}
+            WM_ERASEBKGND=>1,
+            WM_PAINT=>{
+                let mut ps:PAINTSTRUCT=std::mem::zeroed();
+                let dc=BeginPaint(h,&mut ps);
+                let mut rc:RECT=std::mem::zeroed();
+                GetClientRect(h,&mut rc);
+                let state=HARNESS.take();
+                if let Some(mut state)=state{
+                    let was_gpu=state.backend.is_some();
+                    if !dc.is_null() && rc.right>0 && rc.bottom>0{
+                        state.update(h,dc,rc.right,rc.bottom);
+                    }
+                    let gpu=state.backend.is_some();
+                    EndPaint(h,&ps);
+                    HARNESS.set(Some(state));
+                    if was_gpu!=gpu{title(h,gpu);}
+                }else{EndPaint(h,&ps);}
+                0
+            }
+            WM_TIMER if w==1=>{
+                let failed=HARNESS.with_borrow_mut(|slot|{
+                    let Some(state)=slot.as_mut()else{return false};
+                    if state.backend.as_ref().is_some_and(|(sample,_)|sample.gpu._d3d.GetDeviceRemovedReason().is_err()){
+                        state.fallback();true
+                    }else{false}
+                });
+                if failed{title(h,false);InvalidateRect(h,null(),0);}
+                0
+            }
+            WM_KEYDOWN if w==0x46=>{
+                HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.fallback();}});
+                title(h,false);
+                InvalidateRect(h,null(),0);
+                0
+            }
+            WM_KEYDOWN if w==0x1b=>{PostMessageW(h,WM_CLOSE,0,0);0}
+            WM_CLOSE=>{KillTimer(h,1);drop(HARNESS.take());DestroyWindow(h);0}
+            WM_DESTROY=>{drop(HARNESS.take());PostQuitMessage(0);0}
+            _=>DefWindowProcW(h,msg,w,l),
+        }
+    }
+    unsafe{
+        let class:Vec<u16>="ArctaRustPresenterHarness".encode_utf16().chain([0]).collect();
+        let hi=GetModuleHandleW(null());
+        let wc=WNDCLASSW{lpfnWndProc:Some(proc),hInstance:hi,hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
+        if RegisterClassW(&wc)==0{return;}
+        let h=CreateWindowExW(WS_EX_TOOLWINDOW,class.as_ptr(),class.as_ptr(),
+            WS_CAPTION|WS_SYSMENU|WS_THICKFRAME,CW_USEDEFAULT,CW_USEDEFAULT,560,180,
+            null_mut(),null_mut(),hi,null());
+        if h.is_null(){return;}
+        HARNESS.set(Some(PresenterHarness::new()));
+        title(h,false);
+        SetTimer(h,1,1000,None);
+        ShowWindow(h,SW_SHOWNORMAL);
+        InvalidateRect(h,null(),0);
+        let mut msg:MSG=std::mem::zeroed();
+        while GetMessageW(&mut msg,null_mut(),0,0)>0{
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        drop(HARNESS.take());
+        if IsWindow(h)!=0{DestroyWindow(h);}
     }
 }
 
