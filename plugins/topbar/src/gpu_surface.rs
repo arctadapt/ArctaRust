@@ -128,22 +128,26 @@ impl Gpu {
     fn upload_frame(&self,width:u32,height:u32,pixels:&[u8])->Result<IDCompositionSurface> {
         frame_layout(width,height).filter(|(_,len)|*len==pixels.len()).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         let surface=unsafe{self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
-        self.write_frame(&surface,width,height,pixels)?;
+        self.write_region(&surface,width,height,None,pixels)?;
         Ok(surface)
     }
 
-    // Update content on the existing surface. A temporary D2D bitmap is
-    // allocated only for a changed frame, not every mouse event.
-    fn write_frame(&self,surface:&IDCompositionSurface,width:u32,height:u32,pixels:&[u8])->Result<()> {
+    // Initialize the full surface, then update only the affected rectangle.
+    // Do not retain BeginDraw's device context after EndDraw.
+    fn write_region(&self,surface:&IDCompositionSurface,width:u32,height:u32,region:Option<PixelRect>,pixels:&[u8])->Result<()> {
         use windows::Win32::Graphics::Direct2D::{
             ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
         };
+        let bounds=region.unwrap_or(PixelRect{left:0,top:0,right:width,bottom:height});
+        if !bounds.inside(width,height){return Err(Error::from_hresult(E_INVALIDARG));}
+        let (width,height)=(bounds.right-bounds.left,bounds.bottom-bounds.top);
         let (pitch,len)=frame_layout(width,height).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         if pixels.len()!=len {return Err(Error::from_hresult(E_INVALIDARG));}
+        let rect=windows::Win32::Foundation::RECT{left:bounds.left as i32,top:bounds.top as i32,right:bounds.right as i32,bottom:bounds.bottom as i32};
         unsafe {
             let mut offset=POINT::default();
-            let dc:ID2D1DeviceContext=surface.BeginDraw(None,&mut offset)?;
+            let dc:ID2D1DeviceContext=surface.BeginDraw(region.map(|_| &rect as *const _),&mut offset)?;
             let drawing=(||->Result<()>{
                 let rt:&ID2D1RenderTarget=&dc;
                 rt.SetDpi(96.0,96.0);
@@ -167,8 +171,9 @@ impl Gpu {
         let base=gdi_test_frame(432,72).ok_or_else(||Error::from_hresult(E_FAIL))?;
         let surface=self.upload_frame(432,72,&base)?;
         let mut sample=self.attach_surface(hwnd,surface.clone())?;
-        let pixels=base.clone();
-        sample.bridge=Some(Bridge {surface,base,pixels,hover:None});
+        let tiles=bridge_tiles();
+        let scratch=Vec::with_capacity(44*44*4);
+        sample.bridge=Some(Bridge {surface,base,scratch,tiles,hover:None});
         Ok(sample)
     }
 
@@ -347,7 +352,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
                             if bridge && genie.is_none() {
                                 let mut pt=windows_sys::Win32::Foundation::POINT::default();
                                 if GetCursorPos(&mut pt)!=0 && windows_sys::Win32::Graphics::Gdi::ScreenToClient(h,&mut pt)!=0 {
-                                    if let Err(err)=sample.update_bridge(bridge_hit(pt.x,pt.y)){lost=Some(err);break;}
+                                    if let Err(err)=sample.update_bridge_at(pt.x,pt.y){lost=Some(err);break;}
                                 }
                             }
                             continue;
@@ -355,7 +360,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
                         if bridge && genie.is_none() && msg.hwnd==h && msg.message==WM_MOUSEMOVE {
                             let x=(msg.lParam & 0xffff) as i16 as i32;
                             let y=((msg.lParam>>16)&0xffff) as i16 as i32;
-                            if let Err(err)=sample.update_bridge(bridge_hit(x,y)){lost=Some(err);break;}
+                            if let Err(err)=sample.update_bridge_at(x,y){lost=Some(err);break;}
                         }
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -386,30 +391,44 @@ fn color(c: u32, alpha: f32) -> D2D1_COLOR_F {
 
 const BRIDGE_W:u32=432;
 const BRIDGE_H:u32=72;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct PixelRect {left:u32,top:u32,right:u32,bottom:u32}
+impl PixelRect {
+    fn inside(self,w:u32,h:u32)->bool {
+        self.left<self.right && self.top<self.bottom && self.right<=w && self.bottom<=h
+    }
+    fn hit(self,x:i32,y:i32)->bool {
+        x>=self.left as i32 && x<self.right as i32 && y>=self.top as i32 && y<self.bottom as i32
+    }
+}
+fn bridge_tiles()->Vec<PixelRect>{
+    preview_tiles(BRIDGE_W,BRIDGE_H).into_iter().map(|[x,y,w,h]|PixelRect{
+        left:x as u32,top:y as u32,right:(x+w) as u32,bottom:(y+h) as u32
+    }).collect()
+}
 struct Bridge {
     surface:IDCompositionSurface,
     base:Vec<u8>,
-    pixels:Vec<u8>,
+    scratch:Vec<u8>,
+    tiles:Vec<PixelRect>,
     hover:Option<usize>,
 }
-fn bridge_hit(x:i32,y:i32)->Option<usize>{
-    preview_tiles(BRIDGE_W,BRIDGE_H).iter().position(|&[l,t,w,h]| {
-        let (x,y)=(x as f32,y as f32);
-        x>=l && x<l+w && y>=t && y<t+h
-    })
+fn bridge_hit(tiles:&[PixelRect],x:i32,y:i32)->Option<usize>{
+    tiles.iter().position(|r|r.hit(x,y))
 }
-fn highlight_frame(base:&[u8],out:&mut[u8],hover:Option<usize>)->bool {
+/// Produce a tightly packed rectangle from the original opaque frame.
+fn pack_tile(base:&[u8],out:&mut Vec<u8>,rect:PixelRect,highlight:bool)->bool {
     let Some((pitch,len))=frame_layout(BRIDGE_W,BRIDGE_H) else{return false};
-    if base.len()!=len || out.len()!=len{return false;}
-    out.copy_from_slice(base);
-    if let Some(i)=hover {
-        let tiles=preview_tiles(BRIDGE_W,BRIDGE_H);
-        let Some(&[l,t,w,h])=tiles.get(i)else{return false};
-        for y in t as usize..(t+h) as usize {
-            for x in l as usize..(l+w) as usize {
-                let p=y*pitch as usize+x*4;
-                for c in &mut out[p..p+3] {*c=c.saturating_add(24);}
-            }
+    if base.len()!=len || !rect.inside(BRIDGE_W,BRIDGE_H){return false;}
+    let stride=(rect.right-rect.left) as usize*4;
+    out.clear();
+    for y in rect.top..rect.bottom {
+        let p=y as usize*pitch as usize+rect.left as usize*4;
+        out.extend_from_slice(&base[p..p+stride]);
+    }
+    if highlight {
+        for pixel in out.chunks_exact_mut(4){
+            for c in &mut pixel[..3] {*c=c.saturating_add(24);}
         }
     }
     true
@@ -421,11 +440,18 @@ struct Sample {
     bridge:Option<Bridge>,
 }
 impl Sample {
-    fn update_bridge(&mut self,hover:Option<usize>)->Result<()> {
+    fn update_bridge_at(&mut self,x:i32,y:i32)->Result<()> {
         let Some(b)=self.bridge.as_mut()else{return Ok(())};
+        let hover=bridge_hit(&b.tiles,x,y);
         if b.hover==hover{return Ok(());}
-        if !highlight_frame(&b.base,&mut b.pixels,hover){return Err(Error::from_hresult(E_INVALIDARG));}
-        self.gpu.write_frame(&b.surface,BRIDGE_W,BRIDGE_H,&b.pixels)?;
+        // Restore the old tile and highlight the new one. A single commit
+        // publishes both updates. No upload occurs for unchanged hover.
+        for (index,highlight) in [(b.hover,false),(hover,true)] {
+            let Some(i)=index else{continue};
+            let rect=*b.tiles.get(i).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+            if !pack_tile(&b.base,&mut b.scratch,rect,highlight){return Err(Error::from_hresult(E_INVALIDARG));}
+            self.gpu.write_region(&b.surface,BRIDGE_W,BRIDGE_H,Some(rect),&b.scratch)?;
+        }
         unsafe{self.gpu.desktop.Commit()?;}
         b.hover=hover;
         Ok(())
@@ -444,21 +470,21 @@ impl Drop for Sample {
 mod tests {
     use super::*;
     #[test]
-    fn bridge_hover_changes_only_target_tile_and_restores_original() {
+    fn bridge_tile_update_is_packed_and_preserves_alpha() {
         let (_,len)=frame_layout(BRIDGE_W,BRIDGE_H).unwrap();
         let base=vec![10;len];
-        let mut out=vec![0;len];
-        let tiles=preview_tiles(BRIDGE_W,BRIDGE_H);
-        let [x,y,_,_]=tiles[0];
-        assert_eq!(bridge_hit(x as i32,y as i32),Some(0));
-        assert_eq!(bridge_hit(-1,0),None);
-        assert!(highlight_frame(&base,&mut out,Some(0)));
-        let p=(y as usize*BRIDGE_W as usize+x as usize)*4;
-        assert_eq!(&out[p..p+4],&[34,34,34,10]);
-        assert_eq!(&out[..4],&[10;4]);
-        assert!(highlight_frame(&base,&mut out,None));
-        assert_eq!(out,base);
-        assert!(!highlight_frame(&base,&mut out,Some(100)));
+        let mut scratch=Vec::with_capacity(44*44*4);
+        let tiles=bridge_tiles();
+        let rect=tiles[0];
+        assert_eq!(bridge_hit(&tiles,rect.left as i32,rect.top as i32),Some(0));
+        assert_eq!(bridge_hit(&tiles,-1,0),None);
+        assert!(pack_tile(&base,&mut scratch,rect,true));
+        assert_eq!(scratch.len(),44*44*4);
+        assert_eq!(&scratch[..4],&[34,34,34,10]);
+        assert!(pack_tile(&base,&mut scratch,rect,false));
+        assert!(scratch.iter().all(|&x|x==10));
+        assert!(!pack_tile(&base,&mut scratch,PixelRect{left:0,top:0,right:433,bottom:1},false));
+        assert_eq!(scratch.capacity(),44*44*4);
     }
     #[test]
     fn frame_layout_bounds_uploads() {
