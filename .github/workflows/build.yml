@@ -74,6 +74,50 @@ jobs:
       - name: Test rust-search
         run: cargo test --locked
         working-directory: plugins/rust-search
+      - name: Build separate visual preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release -p topbar --features alpha-preview-only --target-dir target/alpha-preview
+          if ($LASTEXITCODE -ne 0) { throw 'Preview build failed' }
+          New-Item -ItemType Directory -Path alpha-review -ErrorAction Stop | Out-Null
+          Copy-Item -LiteralPath target/alpha-preview/release/topbar.exe -Destination alpha-review/ArctaRust-Visual-Preview.exe
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ArctaRust-Visual-Preview.exe" | Set-Content -LiteralPath alpha-review/ArctaRust-Visual-Preview.exe.sha256 -Encoding ascii
+          @(
+            "Source commit: $env:GITHUB_SHA"
+            'Scope: isolated synthetic visual presenter, not the full shell.'
+            'Security status: UNVERIFIED. No antivirus scan or interactive runtime approval.'
+            'For independent security review only. Not approved for installation or distribution.'
+          ) | Set-Content -LiteralPath alpha-review/REVIEW.txt -Encoding utf8
+          Write-Output "Preview executable SHA-256: $hash"
+      - name: Verify preview rejects unsupported arguments
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $proc = Start-Process -FilePath $exe -ArgumentList '--invalid-preview-option' -PassThru
+          if (-not $proc.WaitForExit(10000)) {
+            $proc.Kill()
+            throw 'Preview did not exit on unsupported arguments'
+          }
+          if ($proc.ExitCode -ne 2) { throw "Unexpected preview exit code: $($proc.ExitCode)" }
+      - name: Retain isolated preview for security review only
+        id: alpha-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ArctaRust-Visual-Preview-SECURITY-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
+          path: alpha-review/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record preview archive digest
+        shell: pwsh
+        env:
+          PREVIEW_DIGEST: ${{ steps.alpha-upload.outputs.artifact-digest }}
+        run: |
+          if ($env:PREVIEW_DIGEST -notmatch '^[a-fA-F0-9]{64}$') { throw 'Missing preview archive digest' }
+          "Preview archive SHA-256: $env:PREVIEW_DIGEST" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
       - name: Record installer SHA-256 and QA status
         shell: pwsh
         run: |
