@@ -118,7 +118,7 @@ impl Gpu {
             let target = self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample { gpu:self, target, _root:root })
+            Ok(Sample { gpu:self, target, _root:root,bridge:None })
         }
     }
 
@@ -126,6 +126,15 @@ impl Gpu {
     /// The upload copies the source during CreateBitmap; no borrowed memory
     /// is retained by the composition visual.
     fn upload_frame(&self,width:u32,height:u32,pixels:&[u8])->Result<IDCompositionSurface> {
+        frame_layout(width,height).filter(|(_,len)|*len==pixels.len()).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let surface=unsafe{self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
+        self.write_frame(&surface,width,height,pixels)?;
+        Ok(surface)
+    }
+
+    // Update content on the existing surface. A temporary D2D bitmap is
+    // allocated only for a changed frame, not every mouse event.
+    fn write_frame(&self,surface:&IDCompositionSurface,width:u32,height:u32,pixels:&[u8])->Result<()> {
         use windows::Win32::Graphics::Direct2D::{
             ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
@@ -133,7 +142,6 @@ impl Gpu {
         let (pitch,len)=frame_layout(width,height).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         if pixels.len()!=len {return Err(Error::from_hresult(E_INVALIDARG));}
         unsafe {
-            let surface=self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?;
             let mut offset=POINT::default();
             let dc:ID2D1DeviceContext=surface.BeginDraw(None,&mut offset)?;
             let drawing=(||->Result<()>{
@@ -151,14 +159,17 @@ impl Gpu {
             let ended=surface.EndDraw();
             drawing?;
             ended?;
-            Ok(surface)
+            Ok(())
         }
     }
 
     fn attach_bridge(self,hwnd:HWND)->Result<Sample>{
-        let pixels=gdi_test_frame(432,72).ok_or_else(||Error::from_hresult(E_FAIL))?;
-        let surface=self.upload_frame(432,72,&pixels)?;
-        self.attach_surface(hwnd,surface)
+        let base=gdi_test_frame(432,72).ok_or_else(||Error::from_hresult(E_FAIL))?;
+        let surface=self.upload_frame(432,72,&base)?;
+        let mut sample=self.attach_surface(hwnd,surface.clone())?;
+        let pixels=base.clone();
+        sample.bridge=Some(Bridge {surface,base,pixels,hover:None});
+        Ok(sample)
     }
 
     // A small set of reusable opaque textures. Each Genie band receives its
@@ -209,7 +220,7 @@ impl Gpu {
             let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample {gpu:self,target,_root:root})
+            Ok(Sample {gpu:self,target,_root:root,bridge:None})
         }
     }
 }
@@ -322,7 +333,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
         if h.is_null() {return;}
         // No WARP retry; the active shell's GDI backend is untouched.
         match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h)),None=>gpu.attach_card(HWND(h),true)}) {
-            Ok(sample) => {
+            Ok(mut sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
                     let health_timer=SetTimer(h,2,1000,None);
@@ -333,7 +344,18 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
                             if let Err(err)=sample.gpu._d3d.GetDeviceRemovedReason() {
                                 lost=Some(err);break;
                             }
+                            if bridge && genie.is_none() {
+                                let mut pt=windows_sys::Win32::Foundation::POINT::default();
+                                if GetCursorPos(&mut pt)!=0 && windows_sys::Win32::Graphics::Gdi::ScreenToClient(h,&mut pt)!=0 {
+                                    if let Err(err)=sample.update_bridge(bridge_hit(pt.x,pt.y)){lost=Some(err);break;}
+                                }
+                            }
                             continue;
+                        }
+                        if bridge && genie.is_none() && msg.hwnd==h && msg.message==WM_MOUSEMOVE {
+                            let x=(msg.lParam & 0xffff) as i16 as i32;
+                            let y=((msg.lParam>>16)&0xffff) as i16 as i32;
+                            if let Err(err)=sample.update_bridge(bridge_hit(x,y)){lost=Some(err);break;}
                         }
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -343,7 +365,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool) {
                     ShowWindow(h,SW_HIDE);
                     drop(sample);
                     if let Some(err)=lost {
-                        let message=wide(&format!("GPU device became unavailable: {err}. Preview closed; active GDI shell unchanged."));
+                        let message=wide(&format!("GPU preview update failed: {err}. Preview closed; active GDI shell unchanged."));
                         MessageBoxW(h,message.as_ptr(),title.as_ptr(),MB_OK|MB_ICONINFORMATION);
                     }
                 } else {drop(sample);}
@@ -362,10 +384,52 @@ fn color(c: u32, alpha: f32) -> D2D1_COLOR_F {
         b:((c>>16)&255) as f32/255.0, a:alpha.clamp(0.0,1.0) }
 }
 
+const BRIDGE_W:u32=432;
+const BRIDGE_H:u32=72;
+struct Bridge {
+    surface:IDCompositionSurface,
+    base:Vec<u8>,
+    pixels:Vec<u8>,
+    hover:Option<usize>,
+}
+fn bridge_hit(x:i32,y:i32)->Option<usize>{
+    preview_tiles(BRIDGE_W,BRIDGE_H).iter().position(|&[l,t,w,h]| {
+        let (x,y)=(x as f32,y as f32);
+        x>=l && x<l+w && y>=t && y<t+h
+    })
+}
+fn highlight_frame(base:&[u8],out:&mut[u8],hover:Option<usize>)->bool {
+    let Some((pitch,len))=frame_layout(BRIDGE_W,BRIDGE_H) else{return false};
+    if base.len()!=len || out.len()!=len{return false;}
+    out.copy_from_slice(base);
+    if let Some(i)=hover {
+        let tiles=preview_tiles(BRIDGE_W,BRIDGE_H);
+        let Some(&[l,t,w,h])=tiles.get(i)else{return false};
+        for y in t as usize..(t+h) as usize {
+            for x in l as usize..(l+w) as usize {
+                let p=y*pitch as usize+x*4;
+                for c in &mut out[p..p+3] {*c=c.saturating_add(24);}
+            }
+        }
+    }
+    true
+}
 struct Sample {
     gpu: Gpu,
     target: IDCompositionTarget,
     _root: IDCompositionVisual2,
+    bridge:Option<Bridge>,
+}
+impl Sample {
+    fn update_bridge(&mut self,hover:Option<usize>)->Result<()> {
+        let Some(b)=self.bridge.as_mut()else{return Ok(())};
+        if b.hover==hover{return Ok(());}
+        if !highlight_frame(&b.base,&mut b.pixels,hover){return Err(Error::from_hresult(E_INVALIDARG));}
+        self.gpu.write_frame(&b.surface,BRIDGE_W,BRIDGE_H,&b.pixels)?;
+        unsafe{self.gpu.desktop.Commit()?;}
+        b.hover=hover;
+        Ok(())
+    }
 }
 impl Drop for Sample {
     fn drop(&mut self) {
@@ -379,6 +443,23 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_hover_changes_only_target_tile_and_restores_original() {
+        let (_,len)=frame_layout(BRIDGE_W,BRIDGE_H).unwrap();
+        let base=vec![10;len];
+        let mut out=vec![0;len];
+        let tiles=preview_tiles(BRIDGE_W,BRIDGE_H);
+        let [x,y,_,_]=tiles[0];
+        assert_eq!(bridge_hit(x as i32,y as i32),Some(0));
+        assert_eq!(bridge_hit(-1,0),None);
+        assert!(highlight_frame(&base,&mut out,Some(0)));
+        let p=(y as usize*BRIDGE_W as usize+x as usize)*4;
+        assert_eq!(&out[p..p+4],&[34,34,34,10]);
+        assert_eq!(&out[..4],&[10;4]);
+        assert!(highlight_frame(&base,&mut out,None));
+        assert_eq!(out,base);
+        assert!(!highlight_frame(&base,&mut out,Some(100)));
+    }
     #[test]
     fn frame_layout_bounds_uploads() {
         assert_eq!(frame_layout(432,72),Some((1728,124416)));
