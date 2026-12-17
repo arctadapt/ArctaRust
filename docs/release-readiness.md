@@ -10,6 +10,28 @@
 - Both inherited publishing entry points (`scripts/release.ps1` and `scripts/publish.ps1`, including automatic invocations) are intentionally fail-closed stubs. Do not re-enable them or use them to publish ArctaRust. The QA workflow checks their PowerShell syntax and verifies that their only executable statement is the expected unconditional failure. The fork must have its own release identity, destination, version policy and update trust configuration. The upstream automatic update entry points are disabled in the current security patch; this is not a substitute for a secure, maintained fork-specific update path.
 - No antivirus scan, code signing verification or interactive Windows hardware validation is implied by the GitHub Actions QA workflow. A separate RustSec job checks the two lockfiles used by the shipped build; its result and advisory warnings require review.
 
+## Private Alpha — feedback-first development
+
+The immediate milestone is a limited, isolated Windows evaluation, not a public release or a daily-driver installation. Pause speculative performance tuning and new visual features until the tester reports actual problems. The production gates below remain in force.
+
+### Minimum entry gates
+
+| Gate | Required evidence | Current evidence |
+| --- | --- | --- |
+| Exact candidate CI | Windows build, unit tests and both RustSec audits pass | Integration commit 101ee23 passed run 50172646418; newer source requires its own run |
+| Binary review | Candidate archive and executable digests match; independent security scan and alert review | Not recorded |
+| Safe test scope | Reviewed non-elevated UI preview with no installation, persistence, service changes, shell replacement or taskbar hiding; alternatively a separately reviewed isolated-system test protocol | Not established |
+| Recovery | Disposable Windows environment with restorable snapshot, no personal data, and verified exit/restoration | Not recorded |
+
+Do not describe the inherited installer trial as a non-invasive preview: it uses the elevated launcher, extracts a payload under Program Files, runs topbar and attempts to restore the taskbar afterward. Its crash and restoration behavior is not verified. Existing developer-mode scripts also require source review before use. No installer or preview artifact is approved by this section.
+
+### Evaluation scope after entry gates
+
+- Evaluate the Dock, menus, settings, visual profiles, hover interactions, animations and DPI behavior first. Keep Rust Search installation blocked, upstream updates disabled and Explorer replacement outside the initial evaluation scope.
+- Record baseline and preview CPU, RAM, GPU utilization and subjective responsiveness under comparable conditions; include the commit, hardware, visual profile and observed symptoms. Virtual GPU results are not evidence of physical GPU performance.
+- Prioritize actual crashes, restoration failures and unresponsive controls, then sustained resource use and animation smoothness. Defer new effects, broad refactors, hardware-wide benchmarks and public packaging unless evidence requires them.
+- Stop evaluation if the shell becomes unstable, resource use is excessive, or a security alert occurs. Restore the disposable environment rather than improvising changes on a personal system.
+
 ## Release gates (all required for production)
 
 | Gate | Evidence |
