@@ -76,7 +76,11 @@ pub(crate) fn uninstall() -> Result<(), String> {
         let _ = run("sc.exe", &["start", "WSearch"]);
     }
     // run the unpacked copy: an exe cannot delete itself, so the installed one would leave its folder behind
-    let files = with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]));
-    let _ = fs::remove_dir_all(prog_dir());
-    files
+    // Never remove installed files if the service/task uninstaller reports failure.
+    with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]))?;
+    match fs::remove_dir_all(prog_dir()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", prog_dir().display())),
+    }
 }
