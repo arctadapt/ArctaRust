@@ -40,6 +40,13 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - Remaining release blockers: verify session identity and inherited SID handling (including alternate administrator credentials and multiple sessions), journal ACLs and reparse-point protection, distinction between absent registry/service entries and query errors, scheduled-task ownership and privilege, IPC permissions, and reliable retries after a partially removed plugin. The new changes do not prove those gates are satisfied.
 - Validate recovery and session behavior in an isolated Windows test environment, including interrupted uninstall, access-denied journal cleanup, and restart after partial rollback. Do not use the unverified installer on a personal or production machine.
 
+## Batch 3B — IPC and service review
+
+- Rust Search named pipes explicitly deny remote clients and use an explicit SYSTEM/Administrators ACL with an optional validated local user SID. This does not establish per-file authorization: the privileged index can contain names from other accounts. Treat confidentiality, client identity, request bounds and stalled-client handling as unresolved release blockers.
+- Rust Search uninstall now preserves installed files when the bundled uninstaller returns an error and reports directory cleanup failures. The bundled uninstaller's own error reporting and task/service removal still need verification.
+- The inherited topbar highest-privilege logon task and Rust Search SYSTEM boot tasks require a separate least-privilege and task ownership review. Do not expand their privileges or enable the upstream updater. Test task cleanup and restoration in isolated Windows, not on a personal machine.
+- New IPC and recovery changes require CI plus local authorized/unauthorized connection tests in a disposable Windows environment. No release approval is implied.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
