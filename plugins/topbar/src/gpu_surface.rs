@@ -1,5 +1,5 @@
 //! Experimental Direct3D 11 -> DXGI -> Direct2D -> DirectComposition path.
-//! Only constructed by the opt-in test. The live shell retains GDI.
+//! Constructed by the opt-in test or isolated --gpu-preview. The live shell retains GDI.
 //! No window capture, injection, new service or changes to system configuration.
 #![allow(dead_code)]
 use windows::core::{Interface, Result, Error};
@@ -41,7 +41,7 @@ impl Gpu {
 
     /// Draw a small glass-inspired sample onto a premultiplied BGRA surface.
     /// This is tint and rim only, not a live desktop blur/refraction effect.
-    fn card(&self, width: u32, height: u32, bg: u32) -> Result<IDCompositionSurface> {
+    fn card(&self, width: u32, height: u32, bg: u32, dock_preview: bool) -> Result<IDCompositionSurface> {
         if !(16..=2048).contains(&width) || !(16..=2048).contains(&height) {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
@@ -68,6 +68,22 @@ impl Gpu {
                 dc.FillRoundedRectangle(&make_rect(0.0,radius),&edge);
                 let tint = dc.CreateSolidColorBrush(&color(material,0.94),None)?;
                 dc.FillRoundedRectangle(&make_rect(1.0,radius-1.0),&tint);
+                if dock_preview {
+                    // Synthetic app tiles: no screenshots, app enumeration or external assets.
+                    let palette = [0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade];
+                    for (i, tile) in preview_tiles(width,height).into_iter().enumerate() {
+                        let [x,y,w,h] = tile;
+                        let x = x+offset.x as f32;
+                        let y = y+offset.y as f32;
+                        let rect = D2D_RECT_F { left:x,top:y,right:x+w,bottom:y+h };
+                        let brush=dc.CreateSolidColorBrush(&color(palette[i],0.98),None)?;
+                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT {rect,radiusX:9.0,radiusY:9.0},&brush);
+                        let shine=dc.CreateSolidColorBrush(&color(0xffffff,0.32),None)?;
+                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                            rect:D2D_RECT_F {left:x+8.0,top:y+6.0,right:x+w-8.0,bottom:y+12.0},
+                            radiusX:3.0,radiusY:3.0},&shine);
+                    }
+                }
                 Ok(())
             })();
             let ended = surface.EndDraw();
@@ -80,7 +96,12 @@ impl Gpu {
     /// Attach an animated sample to a caller-owned, dedicated test HWND.
     /// Never call with a third-party or existing shell window.
     unsafe fn attach_sample(self, hwnd: HWND) -> Result<Sample> {
-        let surface = self.card(240,64,0x302820)?;
+        self.attach_card(hwnd, false)
+    }
+
+    fn attach_card(self, hwnd: HWND, dock_preview: bool) -> Result<Sample> {
+        let (width,height) = if dock_preview { (432,72) } else { (240,64) };
+        let surface = self.card(width,height,0x302820,dock_preview)?;
         let root = unsafe { self.desktop.CreateVisual()? };
         let visual = unsafe { self.desktop.CreateVisual()? };
         let animation = animation_on(&self.desktop, &[0.0, 12.0, 0.0], 0.42)
@@ -94,6 +115,68 @@ impl Gpu {
             self.desktop.Commit()?;
             Ok(Sample { gpu:self, target, _root:root, _visual:visual, _surface:surface, _animation:animation })
         }
+    }
+}
+
+fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
+    let size = 44.0_f32.min((width as f32 - 32.0)/6.0 - 8.0).min(height as f32 - 16.0);
+    if size < 20.0 { return Vec::new(); }
+    let gap=8.0;
+    let left=(width as f32-(size*6.0+gap*5.0))*0.5;
+    (0..6).map(|i| [left+i as f32*(size+gap),(height as f32-size)*0.5,size,size]).collect()
+}
+
+/// Preview is explicitly requested, before any shell initialization.
+/// It owns only a temporary window and never hides Explorer or reserves work area.
+pub(super) fn preview() {
+    use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+    use std::ptr::{null,null_mut};
+    unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
+        unsafe {
+            match msg {
+                WM_CLOSE | WM_TIMER => { PostQuitMessage(0); 0 }
+                WM_KEYDOWN if w == 0x1b => { PostQuitMessage(0); 0 }
+                WM_DESTROY => { PostQuitMessage(0); 0 }
+                _ => DefWindowProcW(h,msg,w,l),
+            }
+        }
+    }
+    let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    unsafe {
+        let class=wide("ArctaRustGpuPreview");
+        let title=wide("ArctaRust GPU Dock preview");
+        let hi=GetModuleHandleW(null());
+        let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
+            hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
+        if RegisterClassW(&wc)==0 { return; }
+        let ex=WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW;
+        let style=WS_CAPTION | WS_SYSMENU;
+        let mut r=RECT {left:0,top:0,right:432,bottom:88};
+        AdjustWindowRectEx(&mut r,style,0,ex);
+        let h=CreateWindowExW(ex,class.as_ptr(),title.as_ptr(),style,
+            CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,
+            null_mut(),null_mut(),hi,null());
+        if h.is_null() {return;}
+        // No WARP retry; the active shell's GDI backend is untouched.
+        match Gpu::try_new().and_then(|gpu|gpu.attach_card(HWND(h),true)) {
+            Ok(sample) => {
+                if SetTimer(h,1,12000,None)!=0 {
+                    ShowWindow(h,SW_SHOWNORMAL);
+                    let mut msg:MSG=std::mem::zeroed();
+                    while GetMessageW(&mut msg,null_mut(),0,0)>0 {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    KillTimer(h,1);
+                }
+                drop(sample);
+            }
+            Err(err) => {
+                let message=wide(&format!("GPU preview unavailable: {err}. The active shell has not been changed."));
+                MessageBoxW(h,message.as_ptr(),title.as_ptr(),MB_OK|MB_ICONINFORMATION);
+            }
+        }
+        DestroyWindow(h);
     }
 }
 
@@ -122,6 +205,14 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_tiles_are_disjoint_and_inside_surface() {
+        let tiles=preview_tiles(432,72);
+        assert_eq!(tiles.len(),6);
+        for &[x,y,w,h] in &tiles { assert!(x>=0.0 && y>=0.0 && x+w<=432.0 && y+h<=72.0); }
+        assert!(tiles.windows(2).all(|p|p[0][0]+p[0][2]<=p[1][0]));
+        assert!(preview_tiles(16,16).is_empty());
+    }
     #[test]
     fn colorref_channels_and_alpha() {
         let c=color(0x008040ff,1.5);

@@ -4093,6 +4093,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn main() {
     unsafe {
+        // Diagnostic only: return before shell hooks, work-area or taskbar changes.
+        if std::env::args().any(|a| a == "--gpu-preview") {
+            SetProcessDPIAware();
+            gpu_surface::preview();
+            return;
+        }
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
