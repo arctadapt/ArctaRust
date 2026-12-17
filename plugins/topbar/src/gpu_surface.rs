@@ -467,6 +467,69 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
 // Separate geometry for the interactive presenter: reserve 28% zoom
 // headroom in every slot so adjacent icons cannot overlap.
 // Preview-only menu bar; never reads tray, user settings or active apps.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PreviewControl { Panel, Motion, Glass }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct PreviewControls { open:bool, reduce_motion:bool, glass_enabled:bool }
+impl Default for PreviewControls {
+    fn default()->Self{Self{open:false,reduce_motion:false,glass_enabled:true}}
+}
+impl PreviewControls{
+    fn glass(self,profile:PreviewProfile)->bool{self.glass_enabled&&profile.glass()}
+    fn zoom(self,profile:PreviewProfile)->f32{
+        if self.reduce_motion||self.open{0.0}else{profile.zoom_factor()}
+    }
+    fn toggle(&mut self,action:PreviewControl,profile:PreviewProfile)->bool{
+        match action{
+            PreviewControl::Panel=>self.open=!self.open,
+            PreviewControl::Motion=>self.reduce_motion=!self.reduce_motion,
+            PreviewControl::Glass if profile.glass()=>self.glass_enabled=!self.glass_enabled,
+            PreviewControl::Glass=>return false,
+        }
+        true
+    }
+}
+fn presenter_control_rows(width:u32,height:u32)->Option<[[i32;4];2]>{
+    let bar=presenter_menu_height(width,height) as i32;
+    if bar==0{return None;}
+    let w=(width as i32-24).min(300);
+    let left=(width as i32-w)/2;
+    let top=bar+(height as i32-bar-56)/2;
+    Some([[left,top,left+w,top+26],[left,top+30,left+w,top+56]])
+}
+fn presenter_control_hit(width:u32,height:u32,x:i32,y:i32,open:bool)->Option<PreviewControl>{
+    let bar=presenter_menu_height(width,height) as i32;
+    if bar==0{return None;}
+    let w=width as i32;
+    if y>=0&&y<bar&&x>=w-140&&x<w-100{return Some(PreviewControl::Panel);}
+    if !open{return None;}
+    let rows=presenter_control_rows(width,height)?;
+    rows.iter().position(|&[l,t,r,b]|x>=l&&x<r&&y>=t&&y<b)
+        .map(|i|if i==0{PreviewControl::Motion}else{PreviewControl::Glass})
+}
+unsafe fn paint_presenter_controls(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,profile:PreviewProfile,controls:PreviewControls)->bool{
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    let Some(rows)=presenter_control_rows(width,height)else{return true;};
+    let old_mode=SetBkMode(dc,TRANSPARENT as i32);
+    let old_color=SetTextColor(dc,0xffffff);
+    let mut ok=true;
+    let glass=if !profile.glass(){"Aesthetic only"}else if controls.glass_enabled{"On"}else{"Off"};
+    for (i,[l,t,r,b]) in rows.into_iter().enumerate(){
+        let brush=CreateSolidBrush(if i==1&&!profile.glass(){0x383838}else{0x584c40});
+        if brush.is_null(){ok=false;continue;}
+        let mut rect=RECT{left:l,top:t,right:r,bottom:b};
+        ok &= FillRect(dc,&rect,brush)!=0;
+        DeleteObject(brush);
+        let label=if i==0{format!("Reduce motion: {}",if controls.reduce_motion{"On"}else{"Off"})}else{format!("Glass effect: {}",glass)};
+        let wide:Vec<u16>=label.encode_utf16().chain([0]).collect();
+        rect.left+=8;rect.right-=8;
+        ok &= DrawTextW(dc,wide.as_ptr(),-1,&mut rect,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS)!=0;
+    }
+    SetTextColor(dc,old_color);
+    if old_mode!=0{SetBkMode(dc,old_mode);}
+    ok
+}
+
 const PREVIEW_MENU_H:u32=28;
 fn presenter_menu_height(width:u32,height:u32)->u32{
     if width>=280 && height>=100 {PREVIEW_MENU_H}else{0}
@@ -483,7 +546,7 @@ fn presenter_profile_hit(width:u32,height:u32,x:i32,y:i32)->Option<PreviewProfil
         _=>None
     }
 }
-unsafe fn paint_presenter_menu(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,profile:PreviewProfile)->bool{
+unsafe fn paint_presenter_menu(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,profile:PreviewProfile,controls:PreviewControls)->bool{
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     let bar=presenter_menu_height(width,height) as i32;
     if bar==0{return true;}
@@ -505,7 +568,9 @@ unsafe fn paint_presenter_menu(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u
     };
     let left=w-98;
     let name=if w>=480{format!("ArctaRust     Preview     {}",profile.name())}else{"ArctaRust  Preview".to_string()};
-    ok &= label(&name,RECT{left:10,top:0,right:left-6,bottom:bar},DT_LEFT);
+    ok &= label(&name,RECT{left:10,top:0,right:w-146,bottom:bar},DT_LEFT);
+    if controls.open{ok &= paint(RECT{left:w-138,top:3,right:w-102,bottom:bar-3},0x996b3c);}
+    ok &= label("CC",RECT{left:w-140,top:0,right:w-100,bottom:bar},DT_CENTER);
     for (i,mode) in [PreviewProfile::Performance,PreviewProfile::Balanced,PreviewProfile::Aesthetic].into_iter().enumerate(){
         let x=left+i as i32*30;
         if profile==mode{
@@ -578,7 +643,7 @@ unsafe fn paint_presenter_glyph(dc:windows_sys::Win32::Graphics::Gdi::HDC,index:
     ok
 }
 
-unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool,profile:PreviewProfile)->bool{
+unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool,profile:PreviewProfile,controls:PreviewControls)->bool{
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     if dc.is_null()||frame_layout(width,height).is_none(){return false;}
     let paint=|r:RECT,c:u32|->bool{
@@ -589,6 +654,10 @@ unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:
         ok
     };
     let mut ok=!background||paint(RECT{left:0,top:0,right:width as i32,bottom:height as i32},0x302820);
+    if controls.open && presenter_menu_height(width,height)>0 {
+        ok &= paint_presenter_controls(dc,width,height,profile,controls);
+        return paint_presenter_menu(dc,width,height,profile,controls) && ok;
+    }
     for (i,[x,y,w,h]) in presenter_tiles(width,height).into_iter().enumerate(){
         let level=levels[i].min(100) as f32/100.0;
         let scale=1.0+0.28*level;
@@ -614,7 +683,7 @@ unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:
         DeleteObject(brush);
         ok &= paint_presenter_glyph(dc,i,RECT{left:l,top:t,right:r,bottom:b});
     }
-    ok &= paint_presenter_menu(dc,width,height,profile);
+    ok &= paint_presenter_menu(dc,width,height,profile,controls);
     ok
 }
 
@@ -628,6 +697,25 @@ mod presenter_geometry_tests{
             assert!(glyph.iter().all(|row|row & 0x8001==0));
             for other in &PRESENTER_GLYPHS[..i]{assert_ne!(glyph,other);}
         }
+    }
+    #[test]
+    fn control_center_geometry_and_policy(){
+        for (w,h) in [(320,100),(560,180),(1600,400)]{
+            assert_eq!(presenter_control_hit(w,h,w as i32-120,14,false),Some(PreviewControl::Panel));
+            for (i,[l,t,r,b]) in presenter_control_rows(w,h).unwrap().into_iter().enumerate(){
+                assert!(l>=0 && t>=PREVIEW_MENU_H as i32 && r<=w as i32 && b<=h as i32);
+                let (x,y)=((l+r)/2,(t+b)/2);
+                assert_eq!(presenter_control_hit(w,h,x,y,false),None);
+                assert_eq!(presenter_control_hit(w,h,x,y,true),Some(if i==0{PreviewControl::Motion}else{PreviewControl::Glass}));
+            }
+        }
+        let mut c=PreviewControls::default();
+        assert!(c.glass(PreviewProfile::Aesthetic));
+        assert!(!c.toggle(PreviewControl::Glass,PreviewProfile::Performance));
+        assert!(c.toggle(PreviewControl::Glass,PreviewProfile::Aesthetic));
+        assert!(!c.glass(PreviewProfile::Aesthetic));
+        assert!(c.toggle(PreviewControl::Motion,PreviewProfile::Aesthetic));
+        assert_eq!(c.zoom(PreviewProfile::Aesthetic),0.0);
     }
     #[test]
     fn profile_buttons_respect_menu_bounds(){
@@ -715,10 +803,12 @@ struct PresenterHarness {
     animating:bool,
     totals:UploadTotals,
     profile:PreviewProfile,
+    controls:PreviewControls,
+    dirty:bool,
     glass_cache:Option<Vec<u8>>,
 }
 impl PresenterHarness {
-    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),profile:if glass{PreviewProfile::Aesthetic}else{PreviewProfile::Balanced},glass_cache:None}}
+    fn new(glass:bool)->Self{Self{frame:None,backend:None,try_gpu:true,hover:None,motion:[super::visual::Spring::default();6],painted_motion:[0;6],last_tick:std::time::Instant::now(),animating:false,totals:UploadTotals::default(),profile:if glass{PreviewProfile::Aesthetic}else{PreviewProfile::Balanced},controls:PreviewControls::default(),dirty:true,glass_cache:None}}
     fn set_profile(&mut self,profile:PreviewProfile)->bool{
         if self.profile==profile{return false;}
         self.profile=profile;
@@ -730,8 +820,18 @@ impl PresenterHarness {
         if !profile.gpu(){self.backend=None;}
         true
     }
+    fn control(&mut self,action:PreviewControl)->bool{
+        let previous_glass=self.controls.glass(self.profile);
+        if !self.controls.toggle(action,self.profile){return false;}
+        self.dirty=true;
+        self.hover=None;
+        self.motion=[super::visual::Spring::default();6];
+        self.animating=false;
+        if previous_glass!=self.controls.glass(self.profile){self.frame=None;self.glass_cache=None;}
+        true
+    }
     fn set_hover(&mut self,w:u32,h:u32,x:i32,y:i32)->bool{
-        let next=presenter_hit(w,h,x,y);
+        let next=if self.controls.open{None}else{presenter_hit(w,h,x,y)};
         if next==self.hover{return false;}
         self.hover=next;true
     }
@@ -740,7 +840,7 @@ impl PresenterHarness {
             Some(j)=>super::visual::dock_zoom(
                 (i==j) as u8 as f32,
                 (i.abs_diff(j)==1) as u8 as f32,
-                (i.abs_diff(j)==2) as u8 as f32)/0.28*self.profile.zoom_factor(),
+                (i.abs_diff(j)==2) as u8 as f32)/0.28*self.controls.zoom(self.profile),
             None=>0.0,
         })
     }
@@ -769,17 +869,19 @@ impl PresenterHarness {
         if resized {
             self.frame=None;
             self.frame=super::FrameBuffer::new(dc,w,h,true);
-            self.glass_cache=if self.profile.glass(){super::refraction::scene(w as u32,h as u32,1.0)}else{None};
+            self.glass_cache=if self.controls.glass(self.profile){super::refraction::scene(w as u32,h as u32,1.0)}else{None};
         }
         let levels=self.levels();
         let profile=self.profile;
-        let changed=resized || self.painted_motion!=levels;
+        let controls=self.controls;
+        let changed=resized || self.dirty || self.painted_motion!=levels;
         if changed {
+            self.dirty=false;
             self.painted_motion=levels;
             let background=self.glass_cache.as_ref();
             let ok=self.frame.as_mut().is_some_and(|f|{
                 let copied=background.is_some_and(|pixels|f.copy_bgrx(pixels));
-                paint_presenter_tiles(f.dc,w as u32,h as u32,levels,!copied,profile)
+                paint_presenter_tiles(f.dc,w as u32,h as u32,levels,!copied,profile,controls)
             });
             if !ok{
                 self.frame=None;
@@ -811,7 +913,7 @@ impl PresenterHarness {
             if let Some(frame)=self.frame.as_ref(){
                 if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
             }
-            let _=paint_presenter_tiles(dc,w as u32,h as u32,levels,true,profile);
+            let _=paint_presenter_tiles(dc,w as u32,h as u32,levels,true,profile,controls);
         }
     }
 }
@@ -837,7 +939,7 @@ pub(super) fn presenter_preview(glass:bool){
     fn start_motion(h:HWND){
         HARNESS.with_borrow_mut(|slot|{
             if let Some(state)=slot.as_mut(){
-                if !state.animating && state.profile.zoom_factor()>0.0{
+                if !state.animating && state.controls.zoom(state.profile)>0.0{
                     state.last_tick=std::time::Instant::now();
                     state.animating=unsafe{SetTimer(h,2,16,None)}!=0;
                     if !state.animating{
@@ -856,6 +958,12 @@ pub(super) fn presenter_preview(glass:bool){
             start_motion(h);
             unsafe{InvalidateRect(h,null(),0);}
             refresh_title(h);
+        }
+    }
+    fn apply_control(h:HWND,action:PreviewControl){
+        let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.control(action)));
+        if changed{
+            unsafe{KillTimer(h,2);InvalidateRect(h,null(),0);}
         }
     }
     unsafe extern "system" fn proc(h:windows_sys::Win32::Foundation::HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
@@ -919,20 +1027,28 @@ pub(super) fn presenter_preview(glass:bool){
             WM_LBUTTONUP=>{
                 let mut rc:RECT=std::mem::zeroed();GetClientRect(h,&mut rc);
                 let x=(l&0xffff) as i16 as i32;let y=((l>>16)&0xffff) as i16 as i32;
-                if let Some(profile)=presenter_profile_hit(rc.right.max(0) as u32,rc.bottom.max(0) as u32,x,y){apply_profile(h,profile);}
+                let (width,height)=(rc.right.max(0) as u32,rc.bottom.max(0) as u32);
+                let open=HARNESS.with_borrow(|slot|slot.as_ref().is_some_and(|state|state.controls.open));
+                if let Some(action)=presenter_control_hit(width,height,x,y,open){apply_control(h,action);}
+                else if let Some(profile)=presenter_profile_hit(width,height,x,y){apply_profile(h,profile);}
                 0
             }
             WM_KEYDOWN if PreviewProfile::from_key(w).is_some()=>{
                 apply_profile(h,PreviewProfile::from_key(w).unwrap());
                 0
             }
+            WM_KEYDOWN if w==0x43=>{apply_control(h,PreviewControl::Panel);0}
             WM_KEYDOWN if w==0x46=>{
                 HARNESS.with_borrow_mut(|slot|{if let Some(state)=slot.as_mut(){state.fallback();}});
                 refresh_title(h);
                 InvalidateRect(h,null(),0);
                 0
             }
-            WM_KEYDOWN if w==0x1b=>{PostMessageW(h,WM_CLOSE,0,0);0}
+            WM_KEYDOWN if w==0x1b=>{
+                let open=HARNESS.with_borrow(|slot|slot.as_ref().is_some_and(|state|state.controls.open));
+                if open{apply_control(h,PreviewControl::Panel);}else{PostMessageW(h,WM_CLOSE,0,0);}
+                0
+            }
             WM_CLOSE=>{KillTimer(h,1);KillTimer(h,2);drop(HARNESS.take());DestroyWindow(h);0}
             WM_DESTROY=>{KillTimer(h,1);KillTimer(h,2);drop(HARNESS.take());PostQuitMessage(0);0}
             _=>DefWindowProcW(h,msg,w,l),
