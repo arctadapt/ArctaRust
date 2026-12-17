@@ -466,15 +466,70 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
 // GDI to draw when its private composition target has been detached.
 // Separate geometry for the interactive presenter: reserve 28% zoom
 // headroom in every slot so adjacent icons cannot overlap.
+// Preview-only menu bar; never reads tray, user settings or active apps.
+const PREVIEW_MENU_H:u32=28;
+fn presenter_menu_height(width:u32,height:u32)->u32{
+    if width>=280 && height>=100 {PREVIEW_MENU_H}else{0}
+}
+fn presenter_profile_hit(width:u32,height:u32,x:i32,y:i32)->Option<PreviewProfile>{
+    let bar=presenter_menu_height(width,height) as i32;
+    if y<0||y>=bar||x<0||x>=width as i32-8{return None;}
+    let left=width as i32-98;
+    if x<left{return None;}
+    match (x-left)/30{
+        0=>Some(PreviewProfile::Performance),
+        1=>Some(PreviewProfile::Balanced),
+        2=>Some(PreviewProfile::Aesthetic),
+        _=>None
+    }
+}
+unsafe fn paint_presenter_menu(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,profile:PreviewProfile)->bool{
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    let bar=presenter_menu_height(width,height) as i32;
+    if bar==0{return true;}
+    let paint=|rect:RECT,color:u32|->bool{
+        let brush=CreateSolidBrush(color);
+        if brush.is_null(){return false;}
+        let ok=FillRect(dc,&rect,brush)!=0;
+        DeleteObject(brush);
+        ok
+    };
+    let w=width as i32;
+    let mut ok=paint(RECT{left:0,top:0,right:w,bottom:bar},0x302a24);
+    ok &= paint(RECT{left:0,top:bar-1,right:w,bottom:bar},0x635950);
+    let old_mode=SetBkMode(dc,TRANSPARENT as i32);
+    let old_color=SetTextColor(dc,0xffffff);
+    let label=|value:&str,mut rect:RECT,flags:u32|->bool{
+        let wide:Vec<u16>=value.encode_utf16().chain([0]).collect();
+        DrawTextW(dc,wide.as_ptr(),-1,&mut rect,flags|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS)!=0
+    };
+    let left=w-98;
+    let name=if w>=480{format!("ArctaRust     Preview     {}",profile.name())}else{"ArctaRust  Preview".to_string()};
+    ok &= label(&name,RECT{left:10,top:0,right:left-6,bottom:bar},DT_LEFT);
+    for (i,mode) in [PreviewProfile::Performance,PreviewProfile::Balanced,PreviewProfile::Aesthetic].into_iter().enumerate(){
+        let x=left+i as i32*30;
+        if profile==mode{
+            ok &= paint(RECT{left:x+2,top:3,right:x+28,bottom:bar-3},0x996b3c);
+        }
+        let key=["1","2","3"][i];
+        ok &= label(key,RECT{left:x,top:0,right:x+30,bottom:bar},DT_CENTER);
+    }
+    SetTextColor(dc,old_color);
+    if old_mode!=0{SetBkMode(dc,old_mode);}
+    ok
+}
+
 fn presenter_tiles(width:u32,height:u32)->Vec<[f32;4]>{
     if frame_layout(width,height).is_none(){return Vec::new();}
+    let bar=presenter_menu_height(width,height) as f32;
+    let body=height as f32-bar;
     let size=44.0_f32.min(((width as f32-32.0)/6.0-6.0)/1.28)
-        .min((height as f32-16.0)/1.28);
+        .min((body-16.0)/1.28);
     if size<20.0{return Vec::new();}
     let stride=size*1.28+6.0;
     let first=(width as f32-stride*6.0)*0.5+stride*0.5;
     (0..6).map(|i|[first+i as f32*stride-size*0.5,
-        (height as f32-size)*0.5,size,size]).collect()
+        bar+(body-size)*0.5,size,size]).collect()
 }
 fn presenter_hit(w:u32,h:u32,x:i32,y:i32)->Option<usize>{
     // Keep hit targets independent of magnification to avoid hover jitter.
@@ -523,7 +578,7 @@ unsafe fn paint_presenter_glyph(dc:windows_sys::Win32::Graphics::Gdi::HDC,index:
     ok
 }
 
-unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool)->bool{
+unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool,profile:PreviewProfile)->bool{
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     if dc.is_null()||frame_layout(width,height).is_none(){return false;}
     let paint=|r:RECT,c:u32|->bool{
@@ -559,6 +614,7 @@ unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:
         DeleteObject(brush);
         ok &= paint_presenter_glyph(dc,i,RECT{left:l,top:t,right:r,bottom:b});
     }
+    ok &= paint_presenter_menu(dc,width,height,profile);
     ok
 }
 
@@ -574,12 +630,24 @@ mod presenter_geometry_tests{
         }
     }
     #[test]
+    fn profile_buttons_respect_menu_bounds(){
+        for (w,h) in [(320,100),(560,180),(1600,400)]{
+            let left=w as i32-98;
+            for (i,profile) in [PreviewProfile::Performance,PreviewProfile::Balanced,PreviewProfile::Aesthetic].into_iter().enumerate(){
+                assert_eq!(presenter_profile_hit(w,h,left+15+i as i32*30,14),Some(profile));
+            }
+            assert_eq!(presenter_profile_hit(w,h,left+15,28),None);
+            assert_eq!(presenter_profile_hit(w,h,left-1,14),None);
+        }
+        assert_eq!(presenter_profile_hit(432,72,350,14),None);
+    }
+    #[test]
     fn preview_slots_reserve_zoom_headroom(){
         for (w,h) in [(320,100),(432,72),(560,180),(1600,400)]{
             let tiles=presenter_tiles(w,h);
             assert_eq!(tiles.len(),6);
             for (i,&[x,y,a,b]) in tiles.iter().enumerate(){
-                assert!(x-a*0.14>=0.0 && y-b*0.14>=0.0);
+                assert!(x-a*0.14>=0.0 && y-b*0.14>=presenter_menu_height(w,h) as f32);
                 assert!(x+a*1.14<=w as f32 && y+b*1.14<=h as f32);
                 assert_eq!(presenter_hit(w,h,(x+a/2.0) as i32,(y+b/2.0) as i32),Some(i));
                 if i+1<tiles.len(){assert!(x+a*1.14<tiles[i+1][0]-tiles[i+1][2]*0.14);}
@@ -704,13 +772,14 @@ impl PresenterHarness {
             self.glass_cache=if self.profile.glass(){super::refraction::scene(w as u32,h as u32,1.0)}else{None};
         }
         let levels=self.levels();
+        let profile=self.profile;
         let changed=resized || self.painted_motion!=levels;
         if changed {
             self.painted_motion=levels;
             let background=self.glass_cache.as_ref();
             let ok=self.frame.as_mut().is_some_and(|f|{
                 let copied=background.is_some_and(|pixels|f.copy_bgrx(pixels));
-                paint_presenter_tiles(f.dc,w as u32,h as u32,levels,!copied)
+                paint_presenter_tiles(f.dc,w as u32,h as u32,levels,!copied,profile)
             });
             if !ok{
                 self.frame=None;
@@ -742,7 +811,7 @@ impl PresenterHarness {
             if let Some(frame)=self.frame.as_ref(){
                 if BitBlt(dc,0,0,w,h,frame.dc,0,0,SRCCOPY)!=0{return;}
             }
-            let _=paint_presenter_tiles(dc,w as u32,h as u32,levels,true);
+            let _=paint_presenter_tiles(dc,w as u32,h as u32,levels,true,profile);
         }
     }
 }
@@ -779,6 +848,15 @@ pub(super) fn presenter_preview(glass:bool){
                 }
             }
         });
+    }
+    fn apply_profile(h:HWND,profile:PreviewProfile){
+        let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_profile(profile)));
+        if changed{
+            unsafe{KillTimer(h,2);}
+            start_motion(h);
+            unsafe{InvalidateRect(h,null(),0);}
+            refresh_title(h);
+        }
     }
     unsafe extern "system" fn proc(h:windows_sys::Win32::Foundation::HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         match msg{
@@ -838,15 +916,14 @@ pub(super) fn presenter_preview(glass:bool){
                 if !active{KillTimer(h,2);}
                 0
             }
+            WM_LBUTTONUP=>{
+                let mut rc:RECT=std::mem::zeroed();GetClientRect(h,&mut rc);
+                let x=(l&0xffff) as i16 as i32;let y=((l>>16)&0xffff) as i16 as i32;
+                if let Some(profile)=presenter_profile_hit(rc.right.max(0) as u32,rc.bottom.max(0) as u32,x,y){apply_profile(h,profile);}
+                0
+            }
             WM_KEYDOWN if PreviewProfile::from_key(w).is_some()=>{
-                let profile=PreviewProfile::from_key(w).unwrap();
-                let changed=HARNESS.with_borrow_mut(|slot|slot.as_mut().is_some_and(|state|state.set_profile(profile)));
-                if changed{
-                    KillTimer(h,2);
-                    start_motion(h);
-                    InvalidateRect(h,null(),0);
-                    refresh_title(h);
-                }
+                apply_profile(h,PreviewProfile::from_key(w).unwrap());
                 0
             }
             WM_KEYDOWN if w==0x46=>{
