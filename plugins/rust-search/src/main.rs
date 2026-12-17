@@ -670,8 +670,9 @@ fn main() {
         args.drain(..2);
     }
     let cmd = args.first().map(String::as_str);
-    if cmd == Some("--serve") {
-        serve_log(drive);
+    if matches!(cmd, Some("--serve" | "--install")) {
+        eprintln!("Privileged Rust Search is temporarily disabled pending file-access authorization review.");
+        std::process::exit(1);
     }
     if matches!(cmd, Some("--serve" | "--install" | "--uninstall" | "--bench")) {
         let allow = args.iter().position(|a| a == "--allow").and_then(|i| args.get(i + 1)).cloned();
