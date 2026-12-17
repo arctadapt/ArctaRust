@@ -106,6 +106,7 @@ fn phy_name(t: i32) -> &'static str {
     }
 }
 
+static APP_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
@@ -153,7 +154,9 @@ thread_local! {
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     // The rendered result owns its app identities, not mutable catalog indices.
-    static DISPLAYED: RefCell<Vec<(String,Vec<u16>)>> = const { RefCell::new(Vec::new()) };
+    static DISPLAYED: RefCell<std::rc::Rc<Vec<(String,Vec<u16>)>>> = RefCell::new(std::rc::Rc::new(Vec::new()));
+    static DISPLAY_REV: Cell<u64> = const { Cell::new(0) };
+    static START_IDLE: Cell<u8> = const { Cell::new(0) };
     static DISPLAY_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static APP_HITS: RefCell<Vec<(RECT,usize)>> = const { RefCell::new(Vec::new()) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
@@ -265,7 +268,9 @@ pub fn load_apps() {
     v.iter().filter_map(|a| group_of(&wstr(&a.1)).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id) }));
     v.sort_by_key(|a| a.0.to_lowercase());
-    *APPS.lock().unwrap() = v;
+    let mut apps=APPS.lock().unwrap();
+    *apps=v;
+    APP_REV.fetch_add(1,Relaxed);
 }
 
 const GROUP: &str = "group:";
@@ -366,7 +371,9 @@ fn pin_file() -> PathBuf {
 }
 
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let mut pinned=PINNED.lock().unwrap();
+    *pinned=std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    APP_REV.fetch_add(1,Relaxed);
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -432,6 +439,7 @@ pub fn start_toggle(path: &str) {
         None => p.push(path.to_string()),
     }
     let _ = std::fs::write(pin_file(), p.join("\n"));
+    APP_REV.fetch_add(1,Relaxed);
 }
 
 static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -464,6 +472,7 @@ fn find_loose_exes(hw: HWND) {
             apps.push((name, w));
             added = true;
         }
+        if added {APP_REV.fetch_add(1,Relaxed);}
         drop(apps);
         if added {
             unsafe { InvalidateRect(hw as HWND, null(), 0) };
@@ -508,6 +517,24 @@ fn filtered() -> Vec<(String,Vec<u16>)> {
         .collect();
     v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
     v.into_iter().filter_map(|x| apps.get(x.2).cloned()).collect()
+}
+
+fn results_dirty(revision:u64,painted:u64,query:&str,painted_query:&str)->bool {
+    revision!=painted || query!=painted_query
+}
+fn start_dirty()->bool {
+    QUERY.with_borrow(|q|DISPLAY_QUERY.with_borrow(|d|results_dirty(APP_REV.load(Relaxed),DISPLAY_REV.get(),q,d)))
+}
+fn refresh_displayed() {
+    // Read revision before taking the snapshot. A concurrent update can
+    // cause an extra refresh, but can never mark stale data as current.
+    let revision=APP_REV.load(Relaxed);
+    if start_dirty() {
+        let next=filtered();
+        DISPLAY_QUERY.set(QUERY.with_borrow(|q|q.clone()));
+        DISPLAYED.set(std::rc::Rc::new(next));
+        DISPLAY_REV.set(revision);
+    }
 }
 
 fn displayed_app(i: usize) -> Option<(String,Vec<u16>)> {
@@ -1332,7 +1359,9 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
         SELALL.set(false);
         SCROLL.set(0);
         SEL.set(0);
-        DISPLAYED.with_borrow_mut(|v|v.clear());
+        DISPLAYED.set(std::rc::Rc::new(Vec::new()));
+        DISPLAY_REV.set(0);
+        START_IDLE.set(0);
         DISPLAY_QUERY.set(String::new());
         APP_HITS.with_borrow_mut(|v|v.clear());
         PASS.set(None);
@@ -1428,6 +1457,7 @@ unsafe fn launch_app(app:&(String,Vec<u16>))->bool {
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
+        APP_REV.fetch_add(1,Relaxed);
         InvalidateRect(FH.get(), null(), 0);
         return false; // the panel stays
     }
@@ -2151,13 +2181,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
             });
         }
         Kind::Start => {
-            let next=filtered();
+            refresh_displayed();
+            let count=DISPLAYED.with_borrow(|v|v.len());
             let capacity=visible_apps(launchpad());
-            let offset=visible_offset(SCROLL.get(),next.len(),capacity);
+            let offset=visible_offset(SCROLL.get(),count,capacity);
             SCROLL.set(offset);
-            SEL.set(scroll_selection(SEL.get(),offset,next.len(),capacity));
-            DISPLAY_QUERY.set(QUERY.with_borrow(|q|q.clone()));
-            DISPLAYED.set(next);
+            SEL.set(scroll_selection(SEL.get(),offset,count,capacity));
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
@@ -2339,6 +2368,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER => {
+            if k==Kind::Start {
+                // Keep the normal timer, but avoid repainting an unchanged
+                // grid. Periodic safety repaint covers theme/status changes.
+                let quiet=START_IDLE.get().saturating_add(1);
+                if !start_dirty() && quiet<10 {START_IDLE.set(quiet);return 0;}
+                START_IDLE.set(0);
+            }
             if k == Kind::Cal {
                 crate::notif::refresh();
             }
@@ -2692,9 +2728,21 @@ mod result_stability_tests {
         QUERY.set("a".into());
         DISPLAY_QUERY.set("a".into());
         let original=("App A".to_string(),vec![65,0]);
-        DISPLAYED.set(vec![original.clone()]);
+        DISPLAYED.set(std::rc::Rc::new(vec![original.clone()]));
         assert_eq!(displayed_app(0),Some(original));
         QUERY.set("b".into());
         assert_eq!(displayed_app(0),None);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn result_cache_invalidates_on_revision_or_query_change() {
+        assert!(!results_dirty(10,10,"app","app"));
+        assert!(results_dirty(11,10,"app","app"));
+        assert!(results_dirty(10,10,"app2","app"));
+        assert!(results_dirty(1,0,"",""));
     }
 }

@@ -2086,13 +2086,18 @@ unsafe fn dock_hover(key: i32, on: bool) -> f32 {
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
+        // No allocation for untouched icons. Retire entries for removed buttons.
+        springs.retain(|_,(_,last,_)|now.saturating_sub(*last)<30_000);
+        if !on && !springs.contains_key(&key) {return (0.0,false);}
         let (spring, last, previous_target) = springs.entry(key).or_insert((Spring::default(), now, 0.0));
         let dt = now.saturating_sub(*last).min(250) as f32 / 1000.0;
         *last = now;
         // Elapsed idle time belongs to the previous target, not the new hover event.
         spring.step(*previous_target, dt);
         *previous_target = target;
-        (spring.value(), !spring.settled(target))
+        let result=(spring.value(), !spring.settled(target));
+        if !on && !result.1 {springs.remove(&key);}
+        result
     });
     if moving { BUSY.set(true); }
     v
@@ -2104,11 +2109,14 @@ unsafe fn hover_progress(key: i32, on: bool) -> f32 {
     let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
+        if !on && !m.contains_key(&key) {return 0.0;}
         let e = m.entry(key).or_insert((0.0, now));
         let dt = now.saturating_sub(e.1).min(50) as f32; // a long pause must not make the first frame jump
         e.1 = now;
         e.0 = if e.0 < target { (e.0 + dt / 130.0).min(target) } else { (e.0 - dt / 180.0).max(target) };
-        e.0
+        let value=e.0;
+        if !on && value==0.0 {m.remove(&key);}
+        value
     });
     if v != target {
         BUSY.set(true);
