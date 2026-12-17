@@ -482,6 +482,47 @@ fn presenter_hit(w:u32,h:u32,x:i32,y:i32)->Option<usize>{
         (x as f32)>=l-a*0.14 && (x as f32)<l+a*1.14 &&
         (y as f32)>=t-b*0.14 && (y as f32)<t+b*1.14)
 }
+// Original synthetic glyphs on a 16x16 grid; no app enumeration, icon
+// extraction, external assets or launching real programs in the preview.
+const PRESENTER_GLYPHS: [[u16;16];6] = [
+    // Files
+    [0,0,0x3e00,0x7f00,0x7ffe,0x7ffe,0x4002,0x4002,0x4002,0x4002,0x4002,0x4002,0x7ffe,0,0,0],
+    // Browser
+    [0,0x07e0,0x1818,0x2424,0x4422,0x4822,0x5042,0x67c6,0x63e6,0x420a,0x4412,0x2424,0x1818,0x07e0,0,0],
+    // Terminal
+    [0,0,0x7ffe,0x4002,0x4002,0x5002,0x4802,0x4402,0x4802,0x5032,0x4032,0x4002,0x7ffe,0,0,0],
+    // Music
+    [0,0,0x07f0,0x0410,0x07f0,0x0410,0x0410,0x0410,0x1c70,0x3cf0,0x3cf0,0x1870,0,0,0,0],
+    // Calendar
+    [0,0x1010,0x1010,0x7ffe,0x4002,0x7ffe,0x4002,0x4992,0x4992,0x4002,0x4992,0x4992,0x4002,0x7ffe,0,0],
+    // Settings
+    [0,0x0180,0x0db0,0x1ff8,0x3e7c,0x360c,0x6406,0x6406,0x6406,0x360c,0x3e7c,0x1ff8,0x0db0,0x0180,0,0],
+];
+
+unsafe fn paint_presenter_glyph(dc:windows_sys::Win32::Graphics::Gdi::HDC,index:usize,bounds:windows_sys::Win32::Foundation::RECT)->bool {
+    use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
+    let Some(rows)=PRESENTER_GLYPHS.get(index)else{return false;};
+    let cell=((bounds.right-bounds.left).min(bounds.bottom-bounds.top)*3/5/16).max(1);
+    let x=bounds.left+(bounds.right-bounds.left-16*cell)/2;
+    let y=bounds.top+(bounds.bottom-bounds.top-16*cell)/2;
+    let brush=CreateSolidBrush(0xffffff);
+    if brush.is_null(){return false;}
+    let mut ok=true;
+    for (row,bits) in rows.iter().copied().enumerate(){
+        let mut col=0;
+        while col<16 {
+            if bits & (1u16<<(15-col))==0 {col+=1;continue;}
+            let start=col;
+            while col<16 && bits & (1u16<<(15-col))!=0 {col+=1;}
+            let rect=RECT{left:x+start*cell,top:y+row as i32*cell,
+                right:x+col*cell,bottom:y+(row as i32+1)*cell};
+            ok &= FillRect(dc,&rect,brush)!=0;
+        }
+    }
+    DeleteObject(brush);
+    ok
+}
+
 unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:u32,height:u32,levels:[u8;6],background:bool)->bool{
     use windows_sys::Win32::{Foundation::RECT,Graphics::Gdi::*};
     if dc.is_null()||frame_layout(width,height).is_none(){return false;}
@@ -516,7 +557,7 @@ unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:
         SelectObject(dc,old_pen);
         SelectObject(dc,old_brush);
         DeleteObject(brush);
-        ok &= paint(RECT{left:l+7,top:t+7,right:r-7,bottom:t+10},0xffffff);
+        ok &= paint_presenter_glyph(dc,i,RECT{left:l,top:t,right:r,bottom:b});
     }
     ok
 }
@@ -524,6 +565,14 @@ unsafe fn paint_presenter_tiles(dc:windows_sys::Win32::Graphics::Gdi::HDC,width:
 #[cfg(test)]
 mod presenter_geometry_tests{
     use super::*;
+    #[test]
+    fn synthetic_icons_are_nonempty_and_distinct(){
+        for (i,glyph) in PRESENTER_GLYPHS.iter().enumerate(){
+            assert!(glyph.iter().any(|&row|row!=0));
+            assert!(glyph.iter().all(|row|row & 0x8001==0));
+            for other in &PRESENTER_GLYPHS[..i]{assert_ne!(glyph,other);}
+        }
+    }
     #[test]
     fn preview_slots_reserve_zoom_headroom(){
         for (w,h) in [(320,100),(432,72),(560,180),(1600,400)]{
