@@ -123,6 +123,75 @@ impl Gpu {
         }
     }
 
+    // Native Direct2D displacement effect. No custom shader compiler,
+    // desktop capture, or new device is required. Only private textures.
+    fn refracted_surface(&self,w:u32,h:u32)->Result<IDCompositionSurface>{
+        use windows::Win32::Graphics::Direct2D::{
+            CLSID_D2D1DisplacementMap,D2D1_DISPLACEMENTMAP_PROP_SCALE,
+            D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,
+            D2D1_CHANNEL_SELECTOR_R,D2D1_CHANNEL_SELECTOR_G,D2D1_PROPERTY_TYPE_FLOAT,D2D1_PROPERTY_TYPE_ENUM,
+            D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,
+            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
+        };
+        let (pitch,_)=frame_layout(w,h).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let base=super::refraction::scene(w,h,0.0).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let map=super::refraction::displacement_map(w,h,1.0).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        unsafe{
+            let surface=self.desktop.CreateSurface(w,h,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            let mut offset=POINT::default();
+            let dc:ID2D1DeviceContext=surface.BeginDraw(None,&mut offset)?;
+            let drawing=(||->Result<()>{
+                dc.SetDpi(96.0,96.0);
+                let rt:&ID2D1RenderTarget=&dc;
+                let props=D2D1_BITMAP_PROPERTIES{
+                    pixelFormat:D2D1_PIXEL_FORMAT{format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},
+                    dpiX:96.0,dpiY:96.0,
+                };
+                let size=D2D_SIZE_U{width:w,height:h};
+                let image=rt.CreateBitmap(size,Some(base.as_ptr().cast()),pitch,&props)?;
+                let displacement=rt.CreateBitmap(size,Some(map.as_ptr().cast()),pitch,&props)?;
+                let effect=dc.CreateEffect(&CLSID_D2D1DisplacementMap)?;
+                effect.SetInput(0,&image,true);
+                effect.SetInput(1,&displacement,true);
+                effect.SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE.0 as u32,D2D1_PROPERTY_TYPE_FLOAT,&super::refraction::DISPLACEMENT_SCALE.to_le_bytes())?;
+                effect.SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT.0 as u32,D2D1_PROPERTY_TYPE_ENUM,&D2D1_CHANNEL_SELECTOR_R.0.to_le_bytes())?;
+                effect.SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT.0 as u32,D2D1_PROPERTY_TYPE_ENUM,&D2D1_CHANNEL_SELECTOR_G.0.to_le_bytes())?;
+                let output=effect.GetOutput()?;
+                let target=windows_numerics::Vector2{X:offset.x as f32,Y:offset.y as f32};
+                let bounds=D2D_RECT_F{left:0.0,top:0.0,right:w as f32,bottom:h as f32};
+                let dest=D2D_RECT_F{left:target.X,top:target.Y,right:target.X+w as f32,bottom:target.Y+h as f32};
+                // Initialize the complete surface before compositing the cropped effect.
+                rt.DrawBitmap(&image,Some(&dest),1.0,windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,None);
+                dc.DrawImage(&output,Some(&target),Some(&bounds),D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+                let radius=(h as f32*0.32).min(36.0).max(8.0);
+                let cx=(w as f32-1.0)*0.5;
+                let cy=(h as f32-1.0)*0.5;
+                let half=(cx-12.0-radius).max(0.0);
+                let rect=D2D1_ROUNDED_RECT{
+                    rect:D2D_RECT_F{left:target.X+cx-half-radius,top:target.Y+cy-radius,right:target.X+cx+half+radius,bottom:target.Y+cy+radius},
+                    radiusX:radius,radiusY:radius,
+                };
+                let tint=dc.CreateSolidColorBrush(&color(0xe1d7cd,0.17),None)?;
+                dc.FillRoundedRectangle(&rect,&tint);
+                let rim=dc.CreateSolidColorBrush(&color(0xffffff,0.45),None)?;
+                dc.DrawRoundedRectangle(&rect,&rim,1.0,None::<&windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>);
+                Ok(())
+            })();
+            let ended=surface.EndDraw();
+            drawing?;ended?;
+            Ok(surface)
+        }
+    }
+    fn attach_refraction(self,hwnd:HWND)->Result<Sample>{
+        let (w,h)=(432,88);
+        let surface=self.refracted_surface(w,h).or_else(|_|{
+            let pixels=super::refraction::scene(w,h,1.0).ok_or_else(||Error::from_hresult(E_FAIL))?;
+            self.upload_frame(w,h,&pixels)
+        })?;
+        self.attach_surface(hwnd,surface,false)
+    }
+
     /// Upload opaque, top-down BGRX pixels. GDI's fourth byte is not alpha.
     /// The upload copies the source during CreateBitmap; no borrowed memory
     /// is retained by the composition visual.
@@ -313,7 +382,7 @@ fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
 
 /// Preview is explicitly requested, before any shell initialization.
 /// It owns only a temporary window and never hides Explorer or reserves work area.
-pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool) {
+pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bool) {
     use windows_sys::Win32::{Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
     use std::ptr::{null,null_mut};
     unsafe extern "system" fn proc(h: windows_sys::Win32::Foundation::HWND, msg:u32, w:WPARAM,l:LPARAM)->LRESULT {
@@ -330,7 +399,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool) {
     let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let class=wide("ArctaRustGpuPreview");
-        let title=wide(if genie.is_some() {"ArctaRust GPU Genie preview"} else if overlay {"ArctaRust GPU overlay preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
+        let title=wide(if refraction {"ArctaRust Displacement Map preview"} else if genie.is_some() {"ArctaRust GPU Genie preview"} else if overlay {"ArctaRust GPU overlay preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
         let hi=GetModuleHandleW(null());
         let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
             hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
@@ -345,7 +414,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool) {
             null_mut(),null_mut(),hi,null());
         if h.is_null() {return;}
         // No WARP retry; the active shell's GDI backend is untouched.
-        match Gpu::try_new().and_then(|gpu| match genie {Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h),overlay),None=>gpu.attach_card(HWND(h),true)}) {
+        match Gpu::try_new().and_then(|gpu| match genie {None if refraction=>gpu.attach_refraction(HWND(h)),Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h),overlay),None=>gpu.attach_card(HWND(h),true)}) {
             Ok(mut sample) => {
                 if SetTimer(h,1,12000,None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
@@ -897,6 +966,13 @@ mod tests {
         drop(window);
     }
 
+    #[test]
+    #[ignore = "requires a hardware GPU and interactive Windows compositor"]
+    fn native_displacement_surface_smoke(){
+        let gpu=Gpu::try_new().expect("hardware device");
+        let _surface=gpu.refracted_surface(432,88).expect("native displacement effect");
+        unsafe{gpu.desktop.Commit().expect("commit");}
+    }
     #[test]
     #[ignore = "requires a hardware GPU and interactive Windows compositor"]
     fn native_gpu_surface_and_visual_tree_smoke() {

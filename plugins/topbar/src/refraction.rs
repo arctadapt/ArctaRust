@@ -62,6 +62,38 @@ fn render(src:&[u8],dst:&mut[u8],w:u32,h:u32,detail:f32)->Option<()>{
     Some(())
 }
 
+/// Direct2D uses normalized red and green channels as the X and Y
+/// displacement offsets. Keep the reference texture independent of the GPU.
+pub(super) const DISPLACEMENT_SCALE:f32=24.0;
+pub(super) fn displacement_map(w:u32,h:u32,detail:f32)->Option<Vec<u8>>{
+    let n=layout(w,h)?;
+    if !detail.is_finite(){return None;}
+    let q=detail.clamp(0.0,1.0);
+    let mut map=vec![128;n];
+    for p in map.chunks_exact_mut(4){p[0]=0;p[3]=255;}
+    if q==0.0 || w<32 || h<32{return Some(map);}
+    let cx=(w as f32-1.0)*0.5;
+    let cy=(h as f32-1.0)*0.5;
+    let radius=(h as f32*0.32).min(36.0).max(8.0);
+    let half=(cx-12.0-radius).max(0.0);
+    let encode=|v:f32|((0.5+v/DISPLACEMENT_SCALE)*255.0).round().clamp(0.0,255.0) as u8;
+    for y in 0..h{
+        for x in 0..w{
+            let dx=x as f32-cx;
+            let dy=y as f32-cy;
+            let nx=dx-dx.clamp(-half,half);
+            let d=(nx*nx+dy*dy).sqrt();
+            if d<=0.001 || d>=radius{continue;}
+            let edge=d/radius;
+            let shift=q*radius*0.30*edge.powi(3)*(radius-d).min(1.0);
+            let i=(y as usize*w as usize+x as usize)*4;
+            map[i+2]=encode(-nx/d*shift);
+            map[i+1]=encode(-dy/d*shift);
+        }
+    }
+    Some(map)
+}
+
 /// Generate a wholly synthetic scene. The source buffer is temporary and
 /// only the finished refracted frame is retained by the diagnostic.
 pub(super) fn scene(w:u32,h:u32,detail:f32)->Option<Vec<u8>>{
@@ -85,6 +117,19 @@ pub(super) fn scene(w:u32,h:u32,detail:f32)->Option<Vec<u8>>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn displacement_map_neutral_outside_and_opposing_edges(){
+        let flat=displacement_map(128,80,0.0).unwrap();
+        assert!(flat.chunks_exact(4).all(|p|p==[0,128,128,255]));
+        let map=displacement_map(128,80,1.0).unwrap();
+        assert_eq!(&map[..4],&flat[..4]);
+        let top=(17*128+64)*4;
+        let bottom=(62*128+64)*4;
+        assert!(map[top+1]>128);
+        assert!(map[bottom+1]<128);
+        assert!(displacement_map(128,80,f32::NAN).is_none());
+        assert!(displacement_map(1601,80,1.0).is_none());
+    }
     #[test]
     fn zero_detail_and_outside_are_unchanged(){
         let base=scene(128,80,0.0).unwrap();

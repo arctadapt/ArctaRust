@@ -4291,12 +4291,12 @@ fn main() {
             gpu_surface::presenter_preview(std::env::args().any(|a|a=="--glass-refraction-preview"));
             return;
         }
-        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview" || a=="--gpu-overlay-preview") {
+        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview" || a=="--gpu-overlay-preview" || a=="--gpu-refraction-preview") {
             SetProcessDPIAware();
             let genie=if std::env::args().any(|a|a=="--genie-restore-preview") {Some(true)} else if std::env::args().any(|a|a=="--genie-preview") {Some(false)} else {None};
             let overlay=std::env::args().any(|a|a=="--gpu-overlay-preview");
             let bridge=overlay||std::env::args().any(|a|a=="--gpu-bridge-preview");
-            gpu_surface::preview(genie,bridge,overlay);
+            gpu_surface::preview(genie,bridge,overlay,std::env::args().any(|a|a=="--gpu-refraction-preview"));
             return;
         }
         if std::env::args().any(|a| a == "--restore") {
