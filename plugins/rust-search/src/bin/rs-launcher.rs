@@ -1757,14 +1757,18 @@ unsafe fn paint(h: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
-    let old = SelectObject(mem, bmp);
-    draw(mem, w, hgt, &v);
-    BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    if !dc.is_null() && w>0 && hgt>0 {
+        let mem=CreateCompatibleDC(dc);
+        let bmp=if mem.is_null(){null_mut()}else{CreateCompatibleBitmap(dc,w,hgt)};
+        let old=if bmp.is_null(){null_mut()}else{SelectObject(mem,bmp)};
+        if !old.is_null() && old as isize != -1 {
+            draw(mem,w,hgt,&v);
+            BitBlt(dc,0,0,w,hgt,mem,0,0,SRCCOPY);
+            SelectObject(mem,old);
+        }else{draw(dc,w,hgt,&v);}
+        if !bmp.is_null(){DeleteObject(bmp);}
+        if !mem.is_null(){DeleteDC(mem);}
+    }
     EndPaint(h, &ps);
 }
 
@@ -1803,7 +1807,9 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, c_bg());
+    let glass=material::enabled();
+    let panel=if glass {cr(material::glass_chrome(pal().bg,pal().accent,0.65))}else{c_bg()};
+    fill(dc,0,0,w,hgt,panel);
 
     let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
     let nrows = v.rows.len();
@@ -1812,15 +1818,15 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    if material::enabled() {
+    if glass && w>p(22) {
         // Native Spotlight-style inset field; the existing caret and hit geometry stay intact.
         round_rect(g, p(10) as f32, p(8) as f32, (w - p(20)) as f32, p(INPUT_H - 16) as f32, 14.0 * s, c_border());
-        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::surface(pal().bg)));
+        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::glass_card(pal().bg,pal().accent,0.65)));
     }
     if nrows > 0 && v.purge.is_none() {
         let y = rows_top as f32 + v.sel_f * row_h;
         round_rect(g, p(PAD) as f32, y + 2.0 * s, (w - 2 * p(PAD)) as f32, row_h - 4.0 * s, 10.0 * s, c_sel());
-        if !material::enabled() {
+        if !glass {
             round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
         }
     }

@@ -631,7 +631,9 @@ unsafe fn paint(h: HWND) {
     let p = pal();
     use winrust_common::visual_material as material;
     let glass=material::enabled();
-    let (card, side, line) = if glass { (material::surface(p.bg),material::sidebar(p.bg),material::rim(p.bg)) } else { (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1)) };
+    let detail=visual_profile().glass_detail();
+    let panel=if glass{material::glass_chrome(p.bg,p.accent,detail)}else{p.bg};
+    let (card, side, line) = if glass { (material::glass_card(p.bg,p.accent,detail),material::glass_chrome(material::sidebar(p.bg),p.accent,detail),mix(p.line,material::rim(p.bg),detail)) } else { (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1)) };
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -644,8 +646,8 @@ unsafe fn paint(h: HWND) {
         fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, rad - sc(4));
     };
     let mut hits = Vec::new();
-    fill(dc, cr, p.bg, 0);
-    winrust_common::style::backdrop(dc, RECT { left: sc(SIDE_W), ..cr }, SCALE.get());
+    fill(dc,cr,panel,0);
+    if !glass {winrust_common::style::backdrop(dc,RECT{left:sc(SIDE_W),..cr},SCALE.get());}
     fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
     fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
 

@@ -14,7 +14,7 @@ use winrust_common::visual_material as material;
 // a background the user picked is used as is: darkened, a white one turned grey (#355)
 fn own_bg() -> bool { winrust_common::style::custom_colors().is_some_and(|c| c[0] != u32::MAX) }
 pub fn listbg() -> u32 { if own_bg() { pal().bg } else if winrust_common::style::style().light() { winrust_common::style::card() } else { mix(pal().bg, 0, 0.22) } }
-pub fn pill() -> u32 { if material::enabled() { material::surface(pal().bg) } else if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
+pub fn pill() -> u32 { if material::enabled() { material::glass_card(pal().bg,pal().accent,0.65) } else if own_bg() { mix(pal().bg, pal().text, 0.06) } else if winrust_common::style::style().light() { mix(pal().bg, pal().text, 0.06) } else { mix(pal().bg, 0, 0.35) } }
 pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 88;
@@ -530,10 +530,12 @@ unsafe fn paint_chrome(hwnd: HWND) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
     let old = SelectObject(dc, bmp);
-    let bg = CreateSolidBrush(pal().bg);
-    FillRect(dc, &cr, bg);
+    let glass=material::enabled();
+    let chrome=if glass {material::glass_chrome(pal().bg,pal().accent,0.65)}else{pal().bg};
+    let bg=CreateSolidBrush(chrome);
+    FillRect(dc,&cr,bg);
     DeleteObject(bg);
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if !glass {winrust_common::style::backdrop(dc,cr,sc(100) as f32/100.0);}
     SetBkMode(dc, TRANSPARENT as i32);
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
@@ -545,8 +547,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
-        let selected = if material::enabled() { material::selection(pal().bg, pal().accent) } else { pal().active };
-        fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), selected, ta), pal().accent, 0.35 * p), sc(if material::enabled() { 14 } else { 8 }));
+        let selected=if glass{material::selection(chrome,pal().accent)}else{pal().active};
+        fill(dc,*t,mix(mix(mix(chrome,pal().hover,th),selected,ta),pal().accent,0.35*p),sc(if glass{14}else{8}));
         if ta > 0.01 && !material::enabled() { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
         text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
@@ -962,11 +964,12 @@ unsafe fn paint_nav(hwnd: HWND) {
     BUSY.set(false);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
-    let nav_bg = if material::enabled() { material::sidebar(pal().bg) } else { pal().bg };
+    let glass=material::enabled();
+    let nav_bg=if glass{material::glass_chrome(material::sidebar(pal().bg),pal().accent,0.65)}else{pal().bg};
     let bg = CreateSolidBrush(nav_bg);
     FillRect(dc, &cr, bg);
     DeleteObject(bg);
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if !glass {winrust_common::style::backdrop(dc,cr,sc(100) as f32/100.0);}
     SetBkMode(dc, TRANSPARENT as i32);
     let (f_txt, f_head, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(12, 600, ui_face()) as HFONT, font(16, 400, winrust_common::style::icon_face()) as HFONT, font(11, 400, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);

@@ -41,6 +41,15 @@ pub fn glass_inner_edge(bg:u32,rim:u32,depth:f32)->u32 {
     blend(bg,rim,0.48*(1.0-t).powi(2))
 }
 
+/// Material for a raised input or card. A modest tint avoids washing out
+/// text on light themes; detail zero keeps the ordinary surface color.
+pub fn glass_card(bg:u32,accent:u32,detail:f32)->u32 {
+    glass_body(surface(bg),accent,0.4,detail)
+}
+pub fn glass_chrome(bg:u32,accent:u32,detail:f32)->u32 {
+    glass_body(bg,accent,0.45,detail)
+}
+
 pub fn sidebar(bg: u32) -> u32 {
     blend(bg, if dark(bg) { 0xffffff } else { 0 }, 0.035)
 }
@@ -75,6 +84,8 @@ mod tests {
             assert!(glass_body(bg,0xff8800,f32::NAN,f32::NAN)<=0xffffff);
         }
         assert!(glass_body(0x202020,0x202020,0.0,1.0)>glass_body(0x202020,0x202020,1.0,1.0));
+        assert_eq!(glass_card(0x202020,0xffffff,0.0),surface(0x202020));
+        assert_eq!(glass_chrome(0xeeeeee,0xffffff,0.0),0xeeeeee);
         assert_eq!(glass_inner_edge(0x202020,0xffffff,1.0),0x202020);
         assert!(glass_inner_edge(0x202020,0xffffff,0.0)>0x202020);
     }
