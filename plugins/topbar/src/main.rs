@@ -1741,7 +1741,7 @@ fn refresh_status() {
         if n % 3 == 0 {
             read_wifi();
         }
-        if n % (visual_profile().media_seconds() as _) == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
+        if n % visual_profile().media_seconds() == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
             quick::refresh_media();
         }
     }
