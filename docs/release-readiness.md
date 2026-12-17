@@ -7,7 +7,7 @@
 - Native Rust/Win32 GDI remains the default Dock renderer. The optional live GPU presenter is experimental; it is restricted to an explicitly selected opaque horizontal Dock and is intended to recover to GDI on errors. Runtime recovery is not yet verified.
 - The native glass material and desktop-independent refraction reference are separate from live desktop refraction. GPU displacement and full-window Genie deformation are not production-qualified.
 - Keep the existing shell restoration and security-patch behavior. Do not run an unverified installer on a personal or production machine.
-- Do not use the inherited upstream release helper to publish ArctaRust. The fork must have its own release identity, destination, version policy and update trust configuration. The upstream automatic update entry points are disabled in the current security patch; this is not a substitute for a secure, maintained fork-specific update path.
+- Both inherited publishing entry points (`scripts/release.ps1` and `scripts/publish.ps1`, including automatic invocations) are intentionally fail-closed stubs. Do not re-enable them or use them to publish ArctaRust. The QA workflow checks their PowerShell syntax and verifies that their only executable statement is the expected unconditional failure. The fork must have its own release identity, destination, version policy and update trust configuration. The upstream automatic update entry points are disabled in the current security patch; this is not a substitute for a secure, maintained fork-specific update path.
 - No antivirus scan, code signing verification, dependency advisory review or interactive Windows hardware validation is implied by the GitHub Actions QA workflow.
 
 ## Release gates (all required for production)
@@ -28,6 +28,8 @@
 The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, uses locked dependencies for the build and tests, records digests, and retains artifacts only for review. Digests establish byte identity, not authenticity or safety. Hardware smoke tests marked ignored are not executed by the normal unit-test job. The passive sampler in scripts/bench-shell.ps1 does not measure GPU utilization, frame rate, or presentation latency.
 
 ## Known open items
+
+- The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
 
 - Physical Windows GPU compatibility, transparency and device-loss recovery.
 - Verify watchdog restoration after the restart budget is exhausted, and that failed uninstall restoration retains recovery files. These source changes are not a substitute for interactive recovery tests.
