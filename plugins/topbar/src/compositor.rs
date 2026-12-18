@@ -9,8 +9,10 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::core::{IUnknown, Result};
 
-const DURATION: f64 = 0.42;
-const FRAMES: usize = 32;
+pub(super) const GENIE_DURATION_MS: u64 = 480;
+pub(super) const GENIE_DURATION_SECONDS: f64 = GENIE_DURATION_MS as f64 / 1000.0;
+pub(super) const GENIE_FRAMES: usize = 32;
+const FRAMES: usize = GENIE_FRAMES;
 const BANDS: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
@@ -30,13 +32,19 @@ fn segments(values: &[f32], duration: f64) -> Option<Vec<Segment>> {
 
 pub(super) struct BandTrack { pub x: Vec<f32>, pub y: Vec<f32>, pub width: Vec<f32>, pub height: Vec<f32> }
 
+/// Shared normalized timeline for the diagnostic GPU renderer and the live DWM fallback.
+pub(super) fn genie_progress(t: f32, reverse: bool) -> f32 {
+    let t=t.clamp(0.0,1.0);
+    let p=0.35*dock_ease(t)+0.65*super::ease(t);
+    if reverse {1.0-p} else {p}
+}
+
 pub(super) fn tracks(window: Bounds, slot: Bounds, reverse: bool) -> Option<Vec<BandTrack>> {
     (0..BANDS).map(|i| {
         let mut t = BandTrack { x: Vec::with_capacity(FRAMES+1), y: Vec::with_capacity(FRAMES+1),
             width: Vec::with_capacity(FRAMES+1), height: Vec::with_capacity(FRAMES+1) };
         for frame in 0..=FRAMES {
-            let progress = dock_ease(frame as f32 / FRAMES as f32);
-            let p = if reverse { 1.0-progress } else { progress };
+            let p = genie_progress(frame as f32 / FRAMES as f32,reverse);
             let b = strip(window,slot,i,BANDS,p)?;
             t.x.push(b.left); t.y.push(b.top);
             t.width.push((b.right-b.left).max(0.0)); t.height.push((b.bottom-b.top).max(0.0));
@@ -64,8 +72,8 @@ impl Composition {
     /// if allocation or the compositor rejects any one track.
     fn prepare_genie(&self, window: Bounds, slot: Bounds, reverse: bool) -> Option<Vec<[IDCompositionAnimation;4]>> {
         tracks(window,slot,reverse)?.into_iter().map(|t| Some([
-            self.animation(&t.x,DURATION)?, self.animation(&t.y,DURATION)?,
-            self.animation(&t.width,DURATION)?, self.animation(&t.height,DURATION)?,
+            self.animation(&t.x,GENIE_DURATION_SECONDS)?, self.animation(&t.y,GENIE_DURATION_SECONDS)?,
+            self.animation(&t.width,GENIE_DURATION_SECONDS)?, self.animation(&t.height,GENIE_DURATION_SECONDS)?,
         ])).collect()
     }
 }
@@ -101,6 +109,21 @@ mod tests {
         }
         assert_eq!(forward[0].x[0],W.left);
         assert_eq!(forward[0].x[FRAMES],S.left);
+    }
+    #[test]
+    fn shared_timeline_is_monotonic_and_reversible() {
+        assert_eq!(genie_progress(0.0,false),0.0);
+        assert_eq!(genie_progress(1.0,false),1.0);
+        assert_eq!(genie_progress(0.0,true),1.0);
+        assert_eq!(genie_progress(1.0,true),0.0);
+        let mut last=0.0;
+        for ms in 0..=GENIE_DURATION_MS {
+            let t=ms as f32/GENIE_DURATION_MS as f32;
+            let p=genie_progress(t,false);
+            assert!(p+0.000001>=last);
+            assert!((p+genie_progress(t,true)-1.0).abs()<0.000001);
+            last=p;
+        }
     }
     #[test]
     fn segments_meet_and_invalid_inputs_are_rejected() {
