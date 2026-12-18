@@ -115,13 +115,35 @@ pub(super) unsafe fn sync(bar: HWND, width: i32, height: i32) -> i32 {
     h
 }
 
+fn overlaps_header(app:RECT,header:RECT)->bool{
+    app.right>app.left && app.bottom>app.top
+        && header.right>header.left && header.bottom>header.top
+        && app.left<header.right && app.right>header.left
+        && app.top<header.bottom.saturating_sub(1) && app.bottom>header.top
+}
+
+// Some maximized apps keep their old bounds when work area changes.
+// Keep the header from masking their title bar until the app leaves
+// that area. A normally maximized app below the reserved strip is fine.
+unsafe fn maximized_overlaps_header(header:HWND)->bool{
+    let app=GetForegroundWindow();
+    if app.is_null()||IsWindowVisible(app)==0||IsIconic(app)!=0||IsZoomed(app)==0
+        ||window_pid(app)==Some(std::process::id()){return false;}
+    let monitor=MonitorFromWindow(header,MONITOR_DEFAULTTONULL);
+    if monitor.is_null()||MonitorFromWindow(app,MONITOR_DEFAULTTONULL)!=monitor{return false;}
+    let mut strip:RECT=zeroed();
+    if GetWindowRect(header,&mut strip)==0{return false;}
+    overlaps_header(frame(app),strip)
+}
+
 pub(super) unsafe fn visibility(fullscreen: bool) {
     let w = WINDOW.get();
     if w.is_null() { return; }
     let visible = IsWindowVisible(w) != 0;
-    if fullscreen && visible {
+    let hide=fullscreen||maximized_overlaps_header(w);
+    if hide && visible {
         ShowWindow(w, SW_HIDE);
-    } else if !fullscreen && !visible {
+    } else if !hide && !visible {
         ShowWindow(w, SW_SHOWNOACTIVATE);
         refresh();
     }
@@ -243,6 +265,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_maximized_frame_hides_header_only_on_intersection(){
+        let header=RECT{left:0,top:0,right:1920,bottom:28};
+        assert!(overlaps_header(RECT{left:0,top:0,right:1920,bottom:1080},header));
+        assert!(!overlaps_header(RECT{left:0,top:28,right:1920,bottom:1080},header));
+        assert!(!overlaps_header(RECT{left:1920,top:0,right:3200,bottom:1080},header));
+    }
     #[test]
     fn zones_are_disjoint_even_on_narrow_screens() {
         for width in [0, 1, 240, 640, 1920, 3840] {

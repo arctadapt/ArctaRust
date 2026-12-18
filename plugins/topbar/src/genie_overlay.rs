@@ -1,7 +1,8 @@
-//! Native transitions remain authoritative. The temporary layered proxy
-//! may request compositor-managed thumbnail bands for a visible restored
-//! window; no window pixel readback, persistence or capture hooks. Minimize
-//! continues using synthetic feedback because minimized DWM sources can vanish.
+//! Restore uses a temporary compositor thumbnail host while the requested
+//! source is still minimized. Only after the final thumbnail frame do we
+//! invoke native restore. No window pixel readback, capture hooks, global
+//! animation settings or changes to the source window's opacity/style.
+//! Minimize retains the bounded synthetic feedback.
 use super::*;
 use super::genie::{Bounds,strip};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -45,12 +46,10 @@ impl Direction{
         let eased=0.35*visual::dock_ease(t)+0.65*super::ease(t);
         match self{Self::Minimize=>eased,Self::Restore=>1.0-eased}
     }
-    // Native restored content stays visible. Fade the reverse proxy faster
-    // so it does not obscure the foreground app at the end.
     fn opacity(self,elapsed:u64)->u8{
+        if self==Self::Restore {return 255;}
         let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
-        let base=match self{Self::Minimize=>205.0,Self::Restore=>145.0};
-        (base*(1.0-t*t)).round() as u8
+        (205.0*(1.0-t*t)).round() as u8
     }
 }
 // All thumbnail handles are registered to our own top-level host. Their
@@ -84,7 +83,8 @@ fn destination_band(p:Plan,index:usize,progress:f32)->Option<RECT>{
         bottom:(b.bottom.round() as i32).clamp(0,h)})
 }
 unsafe fn source_allowed(w:HWND)->Option<u32>{
-    if w.is_null()||IsWindow(w)==0||IsWindowVisible(w)==0||IsIconic(w)!=0||GetForegroundWindow()!=w{return None;}
+    if w.is_null()||IsWindow(w)==0||IsWindowVisible(w)==0||IsIconic(w)==0
+        ||IsHungAppWindow(w)!=0||GetAncestor(w,GA_ROOT)!=w{return None;}
     // Do not attempt thumbnails when display affinity is protected or
     // cannot be queried; no alternative capture route.
     let mut affinity=0u32;
@@ -98,12 +98,6 @@ impl ThumbnailBands{
         let pid=source_allowed(source)?;
         let mut composed=0;
         if DwmIsCompositionEnabled(&mut composed)!=0||composed==0{return None;}
-        // Refuse clipped/offscreen sources so texture bands are not mapped
-        // to a different visible rectangle.
-        let mut src:RECT=zeroed();
-        if GetWindowRect(source,&mut src)==0
-            ||src.left<0||src.top<0||src.right>GetSystemMetrics(SM_CXSCREEN)
-            ||src.bottom>GetSystemMetrics(SM_CYSCREEN){return None;}
         let mut this=Self{source,pid,size:SIZE{cx:0,cy:0},ids:[0;BANDS]};
         for i in 0..BANDS{
             if DwmRegisterThumbnail(host,source,&mut this.ids[i])!=0{return None;}
@@ -113,7 +107,14 @@ impl ThumbnailBands{
             if i>0&&(size.cx!=this.size.cx||size.cy!=this.size.cy){return None;}
             this.size=size;
         }
-        this.update(plan,1.0,145).then_some(this)
+        // Minimized apps/drivers may expose no usable thumbnail. Refuse a
+        // tiny/iconic image or a grossly incompatible size. A successful
+        // DWM call still cannot guarantee the pixels are current.
+        let w=plan.source.right-plan.source.left;
+        let h=plan.source.bottom-plan.source.top;
+        if (this.size.cx as f32) <w*0.5 || (this.size.cy as f32) <h*0.5
+            || (this.size.cx as f32) >w*2.0 || (this.size.cy as f32) >h*2.0{return None;}
+        this.update(plan,1.0,255).then_some(this)
     }
     unsafe fn update(&self,plan:Plan,progress:f32,opacity:u8)->bool{
         if source_allowed(self.source)!=Some(self.pid){return false;}
@@ -134,8 +135,50 @@ impl ThumbnailBands{
         true
     }
 }
+// Two reusable region handles per frame, regardless of band count. The
+// destination is a regular DWM window, clipped to just the animated shape.
+unsafe fn clip_to_bands(host:HWND,plan:Plan,progress:f32)->bool{
+    let region=CreateRectRgn(0,0,0,0);
+    let scratch=CreateRectRgn(0,0,0,0);
+    if region.is_null()||scratch.is_null(){
+        if !region.is_null(){DeleteObject(region);}
+        if !scratch.is_null(){DeleteObject(scratch);}
+        return false;
+    }
+    let mut any=false;
+    let mut ok=true;
+    for i in 0..BANDS{
+        let Some(r)=destination_band(plan,i,progress)else{ok=false;break;};
+        if !valid(r){continue;}
+        if SetRectRgn(scratch,r.left,r.top,r.right,r.bottom)==0
+            ||CombineRgn(region,region,scratch,RGN_OR)==0 {ok=false;break;}
+        any=true;
+    }
+    DeleteObject(scratch);
+    if ok && any && SetWindowRgn(host,region,1)!=0{
+        // Windows owns the installed region.
+        true
+    }else{DeleteObject(region);false}
+}
+
 #[derive(Clone,Copy)]
-struct Transition{window:HWND,plan:Plan,began:u64,direction:Direction}
+struct RestoreRequest{source:HWND,pid:u32,foreground:HWND}
+impl RestoreRequest{
+    unsafe fn valid(self)->bool{
+        IsIconic(self.source)!=0 && IsWindowVisible(self.source)!=0
+            && window_pid(self.source)==Some(self.pid) && GetForegroundWindow()==self.foreground
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RestoreStep{Cancel,Draw,Finish}
+fn restore_step(valid:bool,animate:bool,final_frame:bool)->RestoreStep{
+    if !valid{RestoreStep::Cancel}
+    else if !animate||final_frame{RestoreStep::Finish}
+    else{RestoreStep::Draw}
+}
+#[derive(Clone,Copy)]
+struct Transition{window:HWND,plan:Plan,began:u64,direction:Direction,
+    restore:Option<RestoreRequest>,final_frame:bool}
 thread_local!{
     static ACTIVE:Cell<Option<Transition>>=const{Cell::new(None)};
     static REGISTERED:Cell<bool>=const{Cell::new(false)};
@@ -151,39 +194,99 @@ pub(super) unsafe fn stop(){
 }
 
 pub(super) unsafe fn start(plan:Plan,direction:Direction){
-    start_impl(plan,direction,None);
+    if direction==Direction::Minimize{let _=start_impl(plan,direction,None);}
 }
-pub(super) unsafe fn start_restore(plan:Plan,source:HWND){
-    start_impl(plan,Direction::Restore,Some(source));
+pub(super) fn restoring(source:HWND)->bool{
+    ACTIVE.get().and_then(|t|t.restore).is_some_and(|r|r.source==source)
 }
-unsafe fn start_impl(plan:Plan,direction:Direction,source:Option<HWND>){
+pub(super) unsafe fn start_restore(plan:Plan,source:HWND)->bool{
+    let Some(pid)=source_allowed(source)else{return false;};
+    start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}))
+}
+unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>)->bool{
     stop();
     let class=wide("ArctaRustGenieProxy");
     let instance=GetModuleHandleW(null());
     if !REGISTERED.get(){
         let wc=WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:class.as_ptr(),..zeroed()};
-        if RegisterClassW(&wc)==0{return;}
+        if RegisterClassW(&wc)==0{return false;}
         REGISTERED.set(true);
     }
     let r=plan.host;
-    let window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
-        class.as_ptr(),null(),WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,
+    // DWM draws the restore thumbnails into a regular top-level host.
+    // Its region excludes the surrounding desktop and it cannot take focus.
+    let ex=WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE
+        |if restore.is_some(){0}else{WS_EX_LAYERED};
+    let window=CreateWindowExW(ex,
+        class.as_ptr(),null(),WS_POPUP|WS_DISABLED,r.left,r.top,r.right-r.left,r.bottom-r.top,
         null_mut(),null_mut(),instance,null());
-    if window.is_null(){return;}
-    if SetLayeredWindowAttributes(window,KEY,direction.opacity(0),LWA_COLORKEY|LWA_ALPHA)==0{
-        DestroyWindow(window);return;
+    if window.is_null(){return false;}
+    if let Some(req)=restore{
+        if !req.valid() || !clip_to_bands(window,plan,1.0){
+            DestroyWindow(window);return false;
+        }
+        let Some(bands)=ThumbnailBands::try_new(window,req.source,plan)else{
+            DestroyWindow(window);return false;
+        };
+        THUMBNAILS.set(Some(bands));
+    }else if SetLayeredWindowAttributes(window,KEY,direction.opacity(0),LWA_COLORKEY|LWA_ALPHA)==0{
+        DestroyWindow(window);return false;
     }
-    // Thumbnail registration can fail on a layered window or on particular
-    // compositor/driver combinations. Always retain the synthetic backing.
-    if let Some(source)=source{
-        THUMBNAILS.set(ThumbnailBands::try_new(window,source,plan));
-    }
-    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction}));
-    if SetTimer(window,1,16,None)==0{stop();return;}
+    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction,restore,final_frame:false}));
+    if SetTimer(window,1,16,None)==0{stop();return false;}
     InvalidateRect(window,null(),0);
     UpdateWindow(window);
     if SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{
+        stop();return false;
+    }
+    true
+}
+
+// Keep the completed thumbnail present until the native restore call returns.
+// Take ownership of the timer/handles before calling into the shell, which
+// can itself dispatch foreground notifications.
+unsafe fn finish_restore(t:Transition,keep_final_frame:bool){
+    let Some(req)=t.restore else{stop();return;};
+    if !req.valid(){stop();return;}
+    if !keep_final_frame{
         stop();
+        if req.valid(){super::bring_native(req.source);}
+        return;
+    }
+    if ACTIVE.get().is_none_or(|a|a.window!=t.window){return;}
+    ACTIVE.set(None);
+    KillTimer(t.window,1);
+    let bands=THUMBNAILS.take();
+    if req.valid(){super::bring_native(req.source);}
+    drop(bands);
+    if IsWindow(t.window)!=0{DestroyWindow(t.window);}
+}
+
+unsafe fn restore_tick(t:Transition,elapsed:u64){
+    let req=t.restore.expect("restore transition");
+    let allowed=animate_ui()&&dock()&&visual_profile()==VisualProfile::Aesthetic;
+    match restore_step(req.valid(),allowed,t.final_frame){
+        RestoreStep::Cancel=>stop(),
+        RestoreStep::Finish=>finish_restore(t,t.final_frame),
+        RestoreStep::Draw=>{
+            let progress=t.direction.progress(elapsed);
+            let ok=if let Some(bands)=THUMBNAILS.take(){
+                let ok=clip_to_bands(t.window,t.plan,progress)&&bands.update(t.plan,progress,255);
+                if ok&&ACTIVE.get().is_some_and(|a|a.window==t.window){
+                    THUMBNAILS.set(Some(bands));
+                    true
+                }else{false}
+            }else{false};
+            if !ok{
+                if ACTIVE.get().is_some_and(|a|a.window==t.window){finish_restore(t,false);}
+            }else if elapsed>=DURATION_MS{
+                // Submit the full-size thumbnail and give DWM one more
+                // timer interval to compose it before revealing the app.
+                let mut final_state=t;
+                final_state.final_frame=true;
+                ACTIVE.set(Some(final_state));
+            }
+        }
     }
 }
 unsafe fn solid(dc:HDC,r:RECT,color:u32){
@@ -199,15 +302,10 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         WM_TIMER if w==1=>{
             if let Some(t)=ACTIVE.get().filter(|t|t.window==h){
                 let elapsed=now_ms().saturating_sub(t.began);
-                if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                if t.restore.is_some(){restore_tick(t,elapsed);}
+                else if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
                 else if SetLayeredWindowAttributes(h,KEY,t.direction.opacity(elapsed),LWA_COLORKEY|LWA_ALPHA)==0{stop();}
                 else{
-                    if let Some(bands)=THUMBNAILS.take(){
-                        if bands.update(t.plan,t.direction.progress(elapsed),t.direction.opacity(elapsed))
-                            && ACTIVE.get().is_some_and(|a|a.window==h){
-                            THUMBNAILS.set(Some(bands));
-                        }
-                    }
                     InvalidateRect(h,null(),0);
                 }
             }
@@ -219,8 +317,10 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             let mut rc:RECT=zeroed();
             GetClientRect(h,&mut rc);
             if !dc.is_null(){
-                solid(dc,rc,KEY);
-                if let Some(t)=ACTIVE.get().filter(|t|t.window==h){
+                let transition=ACTIVE.get().filter(|t|t.window==h);
+                let restoring=transition.is_some_and(|t|t.restore.is_some());
+                solid(dc,rc,if restoring{rgb(28,32,38)}else{KEY});
+                if let Some(t)=transition.filter(|t|t.restore.is_none()){
                     let elapsed=now_ms().saturating_sub(t.began);
                     let p=t.direction.progress(elapsed);
                     for i in 0..BANDS{
@@ -263,19 +363,28 @@ mod tests{
         assert!(source_band(720,500,BANDS).is_none());
     }
     #[test]
-    fn directions_are_complementary_and_fade_to_zero(){
+    fn directions_are_complementary_and_restore_stays_opaque(){
         assert_eq!(Direction::Minimize.progress(0),0.0);
         assert_eq!(Direction::Restore.progress(0),1.0);
         assert_eq!(Direction::Minimize.progress(DURATION_MS),1.0);
         assert_eq!(Direction::Restore.progress(DURATION_MS),0.0);
-        for d in [Direction::Minimize,Direction::Restore]{
-            assert_eq!(d.opacity(DURATION_MS),0);
-            assert!(d.opacity(0)>d.opacity(DURATION_MS/2));
-            assert_eq!(d.opacity(DURATION_MS+10),0);
+        assert_eq!(Direction::Minimize.opacity(DURATION_MS),0);
+        assert!(Direction::Minimize.opacity(0)>Direction::Minimize.opacity(DURATION_MS/2));
+        assert_eq!(Direction::Minimize.opacity(DURATION_MS+10),0);
+        for t in [0,DURATION_MS/2,DURATION_MS,DURATION_MS+10]{
+            assert_eq!(Direction::Restore.opacity(t),255);
         }
         for t in 0..=DURATION_MS{
             assert!((Direction::Minimize.progress(t)+Direction::Restore.progress(t)-1.0).abs()<0.00001);
         }
+    }
+    #[test]
+    fn restore_handoff_waits_for_final_frame_and_respects_cancellation(){
+        assert_eq!(restore_step(true,true,false),RestoreStep::Draw);
+        assert_eq!(restore_step(true,true,true),RestoreStep::Finish);
+        assert_eq!(restore_step(true,false,false),RestoreStep::Finish);
+        assert_eq!(restore_step(false,true,false),RestoreStep::Cancel);
+        assert_eq!(restore_step(false,false,true),RestoreStep::Cancel);
     }
     #[test]
     fn plan_is_bounded_and_local(){

@@ -2275,8 +2275,9 @@ unsafe fn bar_anim(hwnd: HWND) {
 }
 
 unsafe fn bar_step(hwnd: HWND) {
-    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // Fullscreen hides immediately. The floating Dock also yields to an
+    // overlapping app and returns at the screen edge.
+    let target = if FULLSCREEN.load(Relaxed) || ((dock()||i18n::style::autohide()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
@@ -2314,7 +2315,7 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi);
+    if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi)==0{return None;}
     let m = mi.rcMonitor;
     // A fullscreen game brought back with Alt+Tab gets the foreground while still minimized and only then switches the screen
     // over: if the bar stayed on top then, the game lost fullscreen again. The window that was fullscreen counts as such
@@ -2332,9 +2333,13 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
         return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
     }
     let mut r: RECT = zeroed();
-    GetWindowRect(fg, &mut r);
+    if GetWindowRect(fg, &mut r)==0{return None;}
     let caption = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
-    let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
+    // The visible DWM frame and client bounds distinguish real fullscreen
+    // from maximized windows with invisible resize borders or a title bar.
+    let visible=frame(fg);
+    let client=client_screen_rect(fg);
+    let fs = fullscreen_geometry(r,visible,client,m,caption,IsZoomed(fg)!=0);
     // the snipping overlay covers the screen for a moment: the bar sliding away under it flickered (#224)
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
     if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
@@ -2391,6 +2396,26 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
     r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
 }
 
+unsafe fn client_screen_rect(w:HWND)->Option<RECT>{
+    let mut r:RECT=zeroed();
+    if GetClientRect(w,&mut r)==0||r.right<=r.left||r.bottom<=r.top{return None;}
+    let mut a=POINT{x:r.left,y:r.top};
+    let mut b=POINT{x:r.right,y:r.bottom};
+    if ClientToScreen(w,&mut a)==0||ClientToScreen(w,&mut b)==0{return None;}
+    Some(RECT{left:a.x,top:a.y,right:b.x,bottom:b.y})
+}
+
+fn fills_monitor(r:RECT,m:RECT)->bool{
+    r.right>r.left&&r.bottom>r.top&&m.right>m.left&&m.bottom>m.top
+        && r.left<=m.left.saturating_add(2)&&r.top<=m.top.saturating_add(2)
+        && r.right>=m.right.saturating_sub(2)&&r.bottom>=m.bottom.saturating_sub(2)
+}
+fn fullscreen_geometry(outer:RECT,visible:RECT,client:Option<RECT>,monitor:RECT,caption:bool,zoomed:bool)->bool{
+    covers_monitor(outer,monitor,caption,zoomed)
+        || client.is_some_and(|r|fills_monitor(r,monitor))
+        || (!caption&&fills_monitor(visible,monitor))
+}
+
 /// The hidden icons are open, or a menu (a tray app's) is: auto-hide waits (#345).
 unsafe fn tray_in_use() -> bool {
     IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
@@ -2427,17 +2452,27 @@ unsafe fn fs_update(hwnd: HWND) {
     // or an open flyout already keeps the bar visible.
     let now=now_ms();
     let autohide=i18n::style::autohide();
-    let keep=fs || !(autohide || dock_covered()) || fly::any_open();
-    if keep || pointer_keeps_bar() || tray_in_use(){DESK_T.set(now);}
-    let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
+    let covered_dock=!fs&&dock_covered();
+    let keep=fs||!(autohide||covered_dock)||fly::any_open();
+    let pointer= !keep&&pointer_keeps_bar();
+    let tray= !keep&&!pointer&&tray_in_use();
+    if keep||pointer||tray{DESK_T.set(now);}
+    // A maximized app that ignores the floating Dock's area must be
+    // usable immediately. Pointer-at-edge and open controls still reveal it.
+    let max_overlap=covered_dock&&IsZoomed(GetForegroundWindow())!=0;
+    let delay=if max_overlap{0}else{match opt(Opt::HideDelay){0=>2000,ms=>ms as u64}};
+    let desk=!keep&&!pointer&&!tray&&now.saturating_sub(DESK_T.get())>=delay;
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
     }
     if FULLSCREEN.swap(fs, Relaxed) != fs {
         if fs {
+            genie_overlay::stop();
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
+            let tray=TRAYFLY.get();
+            if !tray.is_null(){KillTimer(tray,1);ShowWindow(tray,SW_HIDE);}
             DOCK_TICK.set(false);KillTimer(hwnd,4);
             HV.with_borrow_mut(|v|v.clear());
             DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
@@ -2474,12 +2509,18 @@ unsafe fn dock_covered() -> bool {
         return false;
     }
     let fg = GetForegroundWindow();
-    // a maximized window never hides the dock (it could stay gone until the window was restored)
-    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
+    if fg.is_null() || IsWindowVisible(fg)==0 || IsIconic(fg) != 0
+        || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
         return false;
     }
-    let mut r: RECT = zeroed();
-    GetWindowRect(fg, &mut r);
+    // The desktop and our own panels must never trigger overlap auto-hide.
+    if window_pid(fg)==Some(std::process::id()){return false;}
+    let mut cls=[0u16;64];
+    let n=GetClassNameW(fg,cls.as_mut_ptr(),64).max(0) as usize;
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(),"Progman"|"WorkerW"|"RustExplorer"|"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"){return false;}
+    // A maximized window may legitimately occupy the bottom edge because
+    // the floating Dock reserves no workspace. Use its visible bounds.
+    let r=frame(fg);
     let (x, w) = bar_x_w();
     let top = GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap();
     r.bottom > top && r.right > x && r.left < x + w
@@ -2487,7 +2528,7 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() || (dock()&&DESK_HIDE.load(Relaxed)) {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2651,16 +2692,50 @@ unsafe fn minimize(w:HWND){
     }
 }
 
-// Restrict reverse feedback to explicit Dock actions; Alt+Tab, Mission
-// Control and all other callers retain the existing native bring path.
+// Build the destination from WINDOWPLACEMENT while the real app is still
+// minimized. Native restore remains the authoritative window operation.
+fn placement_screen_rect(rect:RECT,work:RECT,monitor:RECT,tool_window:bool)->Option<RECT>{
+    if rect.right<=rect.left||rect.bottom<=rect.top{return None;}
+    let (dx,dy)=if tool_window{(0,0)}else{
+        (work.left.checked_sub(monitor.left)?,work.top.checked_sub(monitor.top)?)
+    };
+    Some(RECT{left:rect.left.checked_add(dx)?,top:rect.top.checked_add(dy)?,
+        right:rect.right.checked_add(dx)?,bottom:rect.bottom.checked_add(dy)?})
+}
+unsafe fn dock_restore_plan(w:HWND)->Option<genie_overlay::Plan>{
+    let bar=BAR.load(Relaxed) as HWND;
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui()
+        ||bar.is_null()||IsWindowVisible(bar)==0||IsWindow(w)==0
+        ||IsIconic(w)==0||IsWindowVisible(w)==0{return None;}
+    let mon=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if mon.is_null()||mon!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return None;}
+    let mut mi:MONITORINFO=zeroed();
+    mi.cbSize=size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon,&mut mi)==0{return None;}
+    let mut wp:WINDOWPLACEMENT=zeroed();
+    wp.length=size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(w,&mut wp)==0{return None;}
+    let maximized=wp.flags&0x0002!=0||WAS_MAX.with_borrow(|v|v.contains(&w));
+    let source=if maximized{mi.rcWork}else{
+        let tool=(GetWindowLongW(w,GWL_EXSTYLE) as u32)&WS_EX_TOOLWINDOW!=0;
+        placement_screen_rect(wp.rcNormalPosition,mi.rcWork,mi.rcMonitor,tool)?
+    };
+    let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
+    min_rect(&mut target,bar);
+    genie_overlay::plan(source,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
+}
+
+// Explicit Dock restore defers the real window only if the DWM thumbnail
+// animation was successfully armed. A second click restores immediately.
+// Alt+Tab, other native requests and unsupported apps retain native bring.
 unsafe fn bring_from_dock(w:HWND){
-    let was_iconic=IsIconic(w)!=0;
-    bring(w);
-    if was_iconic {
-        if let Some(plan)=dock_transition_plan(w){
-            genie_overlay::start_restore(plan,w);
-        }
+    if genie_overlay::restoring(w){bring(w);return;}
+    PENDING_NATIVE_MIN.set(None);
+    genie_overlay::stop();
+    if let Some(plan)=dock_restore_plan(w){
+        if genie_overlay::start_restore(plan,w){return;}
     }
+    bring(w);
 }
 
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
@@ -2668,8 +2743,14 @@ unsafe fn bring_from_dock(w:HWND){
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
-    PENDING_NATIVE_MIN.set(None);
     genie_overlay::stop();
+    bring_native(w);
+}
+
+// Also used after the last Genie frame; the overlay owns its own cleanup.
+unsafe fn bring_native(w: HWND) {
+    PENDING_NATIVE_MIN.set(None);
+    if IsWindow(w)==0{return;}
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
     let mut wp: WINDOWPLACEMENT = zeroed();
@@ -4947,6 +5028,31 @@ mod tests {
         assert!(!covers_monitor(m, m, true, true)); // a maximized window is never a game
         assert!(!covers_monitor(RECT { left: -8, top: -8, right: 1928, bottom: 1088 }, m, true, false)); // same, IsZoomed false (#237)
         assert!(!covers_monitor(RECT { left: 0, top: 0, right: 1920, bottom: 1032 }, m, false, false)); // leaves the bar's strip
+    }
+
+    #[test]
+    fn true_fullscreen_client_can_have_caption_and_maximized_flags(){
+        use super::{RECT,fullscreen_geometry};
+        let monitor=RECT{left:0,top:0,right:1920,bottom:1080};
+        let outer=RECT{left:-8,top:-8,right:1928,bottom:1088};
+        let ordinary_client=RECT{top:52,..monitor};
+        assert!(fullscreen_geometry(outer,monitor,Some(monitor),monitor,true,true));
+        assert!(!fullscreen_geometry(outer,monitor,Some(ordinary_client),monitor,true,true));
+        assert!(fullscreen_geometry(monitor,monitor,Some(RECT{left:1,top:1,right:1919,bottom:1079}),monitor,false,false));
+        assert!(!fullscreen_geometry(outer,monitor,Some(ordinary_client),monitor,true,false));
+    }
+
+    #[test]
+    fn restore_placement_accounts_for_top_work_area(){
+        use super::{RECT,placement_screen_rect};
+        let monitor=RECT{left:0,top:0,right:1920,bottom:1080};
+        let work=RECT{top:28,..monitor};
+        let normal=RECT{left:100,top:100,right:900,bottom:700};
+        let restored=placement_screen_rect(normal,work,monitor,false).unwrap();
+        assert_eq!((restored.left,restored.top,restored.right,restored.bottom),(100,128,900,728));
+        let tool=placement_screen_rect(normal,work,monitor,true).unwrap();
+        assert_eq!((tool.left,tool.top,tool.right,tool.bottom),(100,100,900,700));
+        assert!(placement_screen_rect(RECT{right:0,..normal},work,monitor,false).is_none());
     }
 
     #[test]
