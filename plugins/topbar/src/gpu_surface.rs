@@ -1622,12 +1622,16 @@ fn frame_damage(width:u32,height:u32,old:&[u8],new:&[u8])->Option<Damage>{
     let mut r=PixelRect{left:width,top:height,right:0,bottom:0};
     for (y,(a,b)) in old.chunks_exact(pitch as usize).zip(new.chunks_exact(pitch as usize)).enumerate(){
         if a==b{continue;}
-        for (x,(p,q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate(){
-            if p[..3]!=q[..3] {
-                r.left=r.left.min(x as u32);r.right=r.right.max(x as u32+1);
-                r.top=r.top.min(y as u32);r.bottom=r.bottom.max(y as u32+1);
-            }
-        }
+        // Only the two outermost changed RGB pixels affect a bounding
+        // rectangle. Skip the interior of a changed row once found.
+        let mut pairs=a.chunks_exact(4).zip(b.chunks_exact(4));
+        let Some(first)=pairs.position(|(p,q)|p[..3]!=q[..3])else{continue;};
+        let last=pairs.rposition(|(p,q)|p[..3]!=q[..3])
+            .map_or(first,|offset|first+1+offset);
+        r.left=r.left.min(first as u32);
+        r.right=r.right.max(last as u32+1);
+        r.top=r.top.min(y as u32);
+        r.bottom=r.bottom.max(y as u32+1);
     }
     if !r.inside(width,height){return Some(Damage::None);}
     let area=(r.right-r.left) as u64*(r.bottom-r.top) as u64;
@@ -2299,6 +2303,19 @@ mod tests {
             let changed=(3..5).contains(&(i%8)) && (2..5).contains(&(i/8));
             assert_eq!(pixel,&[u8::from(changed);4]);
         }
+    }
+    #[test]
+    fn damage_row_extremes_match_sparse_rgb_changes(){
+        let (w,h)=(32u32,8u32);
+        let old=vec![0u8;(w*h*4) as usize];
+        let mut new=old.clone();
+        for (x,y) in [(3,2),(8,2),(14,2),(6,4)]{
+            new[((y*w+x)*4) as usize]=200;
+        }
+        new[((7*w+31)*4+3) as usize]=255;
+        assert_eq!(frame_damage(w,h,&old,&new),Some(Damage::Region(PixelRect{
+            left:3,top:2,right:15,bottom:5
+        })));
     }
     #[test]
     fn frame_damage_skips_equal_and_ignored_alpha() {
