@@ -3304,8 +3304,9 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
             let left = i * width / segments;
             let right = (i + 1) * width / segments;
             let t = i as f32 / (segments - 1) as f32;
-            let upper=glass_rim_color(p.bg,t,true);
-            let lower=glass_rim_color(p.bg,t,false);
+            let detail=profile.glass_detail();
+            let upper=winrust_common::visual_material::dock_glass_rim(p.bg,t,true,detail);
+            let lower=winrust_common::visual_material::dock_glass_rim(p.bg,t,false,detail);
             fill(dc, RECT { left, top: 1, right, bottom: 2 }, upper, 0);
             fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, lower, 0);
             if profile==VisualProfile::Aesthetic && h>=8 {
