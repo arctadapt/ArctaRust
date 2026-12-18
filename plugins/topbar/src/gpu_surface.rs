@@ -1302,6 +1302,10 @@ mod benchmark {
             std::thread::sleep(remaining);
         }
     }
+    // Diagnostic scheduling delay, not display presentation latency.
+    fn lateness_us(deadline:Instant,actual:Instant)->u64{
+        actual.saturating_duration_since(deadline).as_micros().min(u64::MAX as u128) as u64
+    }
     fn scenario(state:&mut PresenterHarness,window:&Window,hover:bool)->io::Result<String>{
         state.reset_metrics();
         let start=Instant::now();
@@ -1310,9 +1314,14 @@ mod benchmark {
         peaks.sample(state);
         let mut samples=[0u64;FRAMES];
         let mut over_budget=0;
+        let mut late=[0u64;FRAMES];
+        let mut gpu_updates=0usize;
+        let mut gdi_updates=0usize;
         for (i,sample) in samples.iter_mut().enumerate(){
             // Every profile gets the identical input and update cadence.
+            late[i]=lateness_us(start+Duration::from_micros(i as u64*FRAME_US),Instant::now());
             *sample=update(state,window,if hover{Some((i/15)%6)}else{None})?;
+            if state.backend.is_some(){gpu_updates+=1;}else{gdi_updates+=1;}
             if *sample>FRAME_US{over_budget+=1;}
             if i%30==29 {peaks.sample(state);}
             wait_until(start+Duration::from_micros((i as u64+1)*FRAME_US));
@@ -1324,11 +1333,13 @@ mod benchmark {
         let max=samples.iter().copied().max().unwrap_or(0);
         let percentile=p95(&mut samples);
         let totals=state.totals;
-        Ok(format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+        let late_p95=p95(&mut late);
+        Ok(format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             state.profile.name(),if hover{"scripted-hover"}else{"steady-check"},backend,
             WIDTH,HEIGHT,FRAMES,elapsed,mean,percentile,max,over_budget,value(cpu),
             value(peaks.ram),value(peaks.local),value(peaks.nonlocal),state.metrics.rebuilds,
-            state.metrics.cache_hits,totals.full,totals.partial,totals.skipped,totals.bytes))
+            state.metrics.cache_hits,totals.full,totals.partial,totals.skipped,totals.bytes,
+            late_p95,gpu_updates,gdi_updates))
     }
     pub(crate) fn run(profile:&str,output:&Path)->io::Result<()> {
         let profile=match profile.to_ascii_lowercase().as_str(){
@@ -1349,7 +1360,7 @@ mod benchmark {
         }
         let steady=scenario(&mut state,&window,false)?;
         let hover=scenario(&mut state,&window,true)?;
-        file.write_all(b"profile,scenario,backend,width,height,updates,elapsed_us,mean_update_us,p95_update_us,max_update_us,updates_over_16667us,process_cpu_us,sampled_peak_working_set_bytes,sampled_peak_gpu_local_bytes,sampled_peak_gpu_nonlocal_bytes,rebuilds,cache_hits,full_uploads,partial_uploads,skipped_uploads,upload_bytes\n")?;
+        file.write_all(b"profile,scenario,backend,width,height,updates,elapsed_us,mean_update_us,p95_update_us,max_update_us,updates_over_16667us,process_cpu_us,sampled_peak_working_set_bytes,sampled_peak_gpu_local_bytes,sampled_peak_gpu_nonlocal_bytes,rebuilds,cache_hits,full_uploads,partial_uploads,skipped_uploads,upload_bytes,p95_schedule_lateness_us,gpu_backend_updates,gdi_backend_updates\n")?;
         file.write_all(steady.as_bytes())?;
         file.write_all(hover.as_bytes())?;
         file.flush()
@@ -1357,6 +1368,13 @@ mod benchmark {
     #[cfg(test)]
     mod tests{
         use super::*;
+        #[test]
+        fn scheduling_lateness_is_nonnegative(){
+            let start=Instant::now();
+            let end=start+Duration::from_micros(250);
+            assert_eq!(lateness_us(start,end),250);
+            assert_eq!(lateness_us(end,start),0);
+        }
         #[test]
         fn percentiles_are_nearest_rank(){
             assert_eq!(p95(&mut []),0);
