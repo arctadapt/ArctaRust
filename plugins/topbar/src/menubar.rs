@@ -189,9 +189,12 @@ pub(super) unsafe fn release() {
 fn island_bounds(z: Zones, unit: i32) -> Option<(i32, i32)> {
     let u = unit.max(1);
     if z.app.1 - z.app.0 < 4 * u { return None; }
+    // Prefer the screen center but reserve a full unit for the app label.
     let w = 3 * u;
-    let right = z.app.1 - u / 4;
-    Some((right - w, right))
+    let low=z.app.0+u;
+    let high=z.app.1-w;
+    let left=(z.calendar.1/2-w/2).clamp(low,high);
+    Some((left,left+w))
 }
 
 unsafe fn paint_strip(hwnd: HWND) {
@@ -243,8 +246,12 @@ unsafe fn paint_strip(hwnd: HWND) {
     label(&model.app, (z.app.0, island.map_or(z.app.1, |i| i.0)), DT_LEFT);
     if let (Some((left, right)), Some((title, playing))) = (island, model.media.as_ref()) {
         let capsule = RECT { left, top: sc(3), right, bottom: rc.bottom - sc(3) };
-        fill(dc, capsule, rgb(16, 16, 19), sc(22));
-        text(dc, &format!("{}  {title}", if *playing { "Ⅱ" } else { "▶" }), RECT { left: left + sc(10), right: right - sc(10), ..capsule }, rgb(245, 245, 247), DT_LEFT);
+        let base=rgb(16,16,19);
+        fill(dc,capsule,mix(base,rgb(255,255,255),detail*0.12),sc(22));
+        fill(dc,RECT{left:left+1,right:right-1,top:capsule.top+1,bottom:capsule.bottom-1},base,sc(20));
+        let button=RECT{left:left+sc(5),right:left+sc(25),..capsule};
+        text(dc,if *playing {"Ⅱ"}else{"▶"},button,rgb(245,245,247),DT_CENTER);
+        text(dc,title,RECT{left:left+sc(29),right:right-sc(10),..capsule},rgb(245,245,247),DT_LEFT|DT_END_ELLIPSIS|DT_SINGLELINE);
     }
     label(&model.status, z.controls, DT_RIGHT);
     label(&model.time, z.calendar, DT_RIGHT);
@@ -314,6 +321,19 @@ mod tests {
         assert!(!header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,false));
         assert!(header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,true));
         assert!(!header_obstructs(RECT{left:0,top:28,right:1920,bottom:1040},header,false));
+    }
+    #[test]
+    fn media_island_stays_in_app_zone_and_prefers_center(){
+        let z=zones(1920,68);
+        let (a,b)=island_bounds(z,68).unwrap();
+        assert_eq!((a+b)/2,960);
+        for width in [720,900,1280,1920,3840]{
+            let z=zones(width,68);
+            if let Some((a,b))=island_bounds(z,68){
+                assert!(a>=z.app.0+68 && b<=z.app.1);
+                assert_eq!(b-a,204);
+            }
+        }
     }
     #[test]
     fn hover_bounds_match_click_targets(){
