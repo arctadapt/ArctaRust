@@ -253,9 +253,9 @@ impl Gpu {
     fn write_region_mode(&self,surface:&IDCompositionSurface,width:u32,height:u32,region:Option<PixelRect>,pixels:&[u8],premultiplied:bool)->Result<()> {
         use windows::Win32::Graphics::Direct2D::{
             ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            D2D1_ANTIALIAS_MODE_ALIASED,
             Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE,D2D1_ALPHA_MODE_PREMULTIPLIED},
         };
-        if premultiplied && region.is_some(){return Err(Error::from_hresult(E_INVALIDARG));}
         let bounds=region.unwrap_or(PixelRect{left:0,top:0,right:width,bottom:height});
         if !bounds.inside(width,height){return Err(Error::from_hresult(E_INVALIDARG));}
         let (width,height)=(bounds.right-bounds.left,bounds.bottom-bounds.top);
@@ -274,11 +274,16 @@ impl Gpu {
                 };
                 let image=rt.CreateBitmap(D2D_SIZE_U {width,height},Some(pixels.as_ptr().cast()),pitch,&props)?;
                 let dest=D2D_RECT_F {left:offset.x as f32,top:offset.y as f32,right:offset.x as f32+width as f32,bottom:offset.y as f32+height as f32};
-                // A new premultiplied surface must have defined transparent
-                // pixels before source-over drawing. Opaque damage writes do
-                // not clear the update region or touch unrelated content.
-                if premultiplied{rt.Clear(Some(&color(0,0.0)));}
+                // BeginDraw's returned offset may point into an atlas.
+                // Clip the update at that offset before clearing transparent
+                // pixels; otherwise Clear could affect neighboring content.
+                // Every pixel in the requested update is initialized.
+                if premultiplied{
+                    rt.PushAxisAlignedClip(&dest,D2D1_ANTIALIAS_MODE_ALIASED);
+                    rt.Clear(Some(&color(0,0.0)));
+                }
                 rt.DrawBitmap(&image,Some(&dest),1.0,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,None);
+                if premultiplied{rt.PopAxisAlignedClip();}
                 Ok(())
             })();
             let ended=surface.EndDraw();
@@ -1421,14 +1426,30 @@ impl PixelPresenter {
 // and are opaque, including GDI antialiasing. At full material opacity,
 // composing these two layers reconstructs the original GDI frame exactly.
 // This is deliberately NOT an estimate of true foreground alpha.
-fn split_foreground(base:&[u8],frame:&[u8],out:&mut[u8])->Option<bool>{
-    if base.len()!=frame.len() || frame.len()!=out.len() || frame.len()%4!=0{return None;}
-    let mut changed=false;
-    for ((background,pixel),dst) in base.chunks_exact(4).zip(frame.chunks_exact(4)).zip(out.chunks_exact_mut(4)){
-        let next=if background[..3]==pixel[..3]{[0,0,0,0]}else{[pixel[0],pixel[1],pixel[2],255]};
-        if &*dst!=next.as_slice(){dst.copy_from_slice(&next);changed=true;}
+fn split_foreground(width:u32,height:u32,base:&[u8],frame:&[u8],out:&mut[u8])->Option<Damage>{
+    let len=split_layout(width,height)?;
+    if base.len()!=len || frame.len()!=len || out.len()!=len{return None;}
+    let stride=width as usize*4;
+    let mut rect=PixelRect{left:width,top:height,right:0,bottom:0};
+    for (y,((base_row,frame_row),out_row)) in base.chunks_exact(stride).zip(frame.chunks_exact(stride)).zip(out.chunks_exact_mut(stride)).enumerate(){
+        for (x,((background,pixel),dst)) in base_row.chunks_exact(4).zip(frame_row.chunks_exact(4)).zip(out_row.chunks_exact_mut(4)).enumerate(){
+            let next=if background[..3]==pixel[..3]{[0,0,0,0]}else{[pixel[0],pixel[1],pixel[2],255]};
+            // Compare all four output channels. Becoming transparent must
+            // damage the old icon location just as becoming opaque does.
+            if &*dst!=next.as_slice(){
+                dst.copy_from_slice(&next);
+                let (x,y)=(x as u32,y as u32);
+                rect.left=rect.left.min(x);rect.right=rect.right.max(x+1);
+                rect.top=rect.top.min(y);rect.bottom=rect.bottom.max(y+1);
+            }
+        }
     }
-    Some(changed)
+    if !rect.inside(width,height){return Some(Damage::None);}
+    let area=u64::from(rect.right-rect.left)*u64::from(rect.bottom-rect.top);
+    // Same full-upload threshold as the opaque presenter; only the
+    // foreground is transferred, never the unchanged material.
+    if area*5>=u64::from(width)*u64::from(height)*3{Some(Damage::Full)}
+    else{Some(Damage::Region(rect))}
 }
 const MAX_SPLIT_BYTES:usize=4*1024*1024;
 fn split_layout(width:u32,height:u32)->Option<usize>{
@@ -1461,7 +1482,7 @@ impl SplitBuffers{
         base.copy_from_slice(dib.bgrx().filter(|p|p.len()==len).ok_or_else(||Error::from_hresult(E_FAIL))?);
         drop(dib);
         let mut foreground=zeroed_pixels(len)?;
-        split_foreground(&base,frame,&mut foreground).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        split_foreground(width,height,&base,frame,&mut foreground).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
         Ok(Self{width,height,key,base,foreground})
     }
     fn matches(&self,width:u32,height:u32,key:u64)->bool{
@@ -1478,23 +1499,31 @@ struct SplitPresenter{
     buffers:SplitBuffers,
     material_visual:IDCompositionVisual2,
     foreground_surface:IDCompositionSurface,
+    scratch:Vec<u8>,
 }
 impl SplitPresenter{
     unsafe fn start(gpu:Gpu,hwnd:HWND,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8])->Result<(Sample,Self)>{
         let buffers=SplitBuffers::new(background,key,w,h,pixels)?;
         let (base,foreground_surface)=buffers.surfaces(&gpu)?;
         let (sample,material_visual)=gpu.attach_live_layers(hwnd,&base,&foreground_surface)?;
-        Ok((sample,Self{buffers,material_visual,foreground_surface}))
+        Ok((sample,Self{buffers,material_visual,foreground_surface,scratch:Vec::new()}))
     }
-    unsafe fn present(&mut self,sample:&Sample,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8])->Result<()>{
+    unsafe fn present(&mut self,sample:&Sample,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8])->Result<Damage>{
         if background.is_null() || key==0{return Err(Error::from_hresult(E_INVALIDARG));}
         if self.buffers.matches(w,h,key){
-            let changed=split_foreground(&self.buffers.base,pixels,&mut self.buffers.foreground).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
-            if !changed{return Ok(());}
-            // Initially upload the full foreground when it changes, so
-            // transparent pixels can safely clear old hover/icon content.
-            sample.gpu.write_region_mode(&self.foreground_surface,w,h,None,&self.buffers.foreground,true)?;
+            let damage=split_foreground(w,h,&self.buffers.base,pixels,&mut self.buffers.foreground).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+            match damage{
+                Damage::None=>return Ok(Damage::None),
+                Damage::Full=>sample.gpu.write_region_mode(&self.foreground_surface,w,h,None,&self.buffers.foreground,true)?,
+                Damage::Region(rect)=>{
+                    let bytes=(rect.right-rect.left) as usize*(rect.bottom-rect.top) as usize*4;
+                    self.scratch.try_reserve_exact(bytes.saturating_sub(self.scratch.len())).map_err(|_|Error::from_hresult(E_FAIL))?;
+                    if !pack_region(w,h,&self.buffers.foreground,rect,&mut self.scratch){return Err(Error::from_hresult(E_INVALIDARG));}
+                    sample.gpu.write_region_mode(&self.foreground_surface,w,h,Some(rect),&self.scratch,true)?;
+                }
+            }
             sample.gpu.desktop.Commit()?;
+            Ok(damage)
         }else{
             let buffers=SplitBuffers::new(background,key,w,h,pixels)?;
             let (base,foreground)=buffers.surfaces(&sample.gpu)?;
@@ -1504,8 +1533,11 @@ impl SplitPresenter{
             sample.gpu.desktop.Commit()?;
             self.buffers=buffers;
             self.foreground_surface=foreground;
+            // The old scratch allocation is unnecessary after resize or
+            // palette changes. Rebuild the small region buffer on demand.
+            self.scratch=Vec::new();
+            Ok(Damage::Full)
         }
-        Ok(())
     }
 }
 enum LivePresenter{Flat(PixelPresenter),Split(SplitPresenter)}
@@ -1577,7 +1609,7 @@ pub(super) unsafe fn present_live(hwnd:windows_sys::Win32::Foundation::HWND,fram
                     let visual=sample.content.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?;
                     p.present(&sample.gpu,visual,w,h,pixels)?;
                 }
-                LivePresenter::Split(p)=>p.present(sample,background,key,w,h,pixels)?,
+                LivePresenter::Split(p)=>{p.present(sample,background,key,w,h,pixels)?;}
             }
         }else{
             let gpu=Gpu::try_new()?;
@@ -1669,20 +1701,46 @@ mod tests {
         let base=[10,20,30,0, 40,50,60,1, 0,0,0,255];
         let frame=[10,20,30,255, 41,50,60,0, 255,255,255,0];
         let mut out=[0;12];
-        assert_eq!(split_foreground(&base,&frame,&mut out),Some(true));
+        assert_eq!(split_foreground(3,1,&base,&frame,&mut out),Some(Damage::Full));
         assert_eq!(out,[0,0,0,0, 41,50,60,255, 255,255,255,255]);
         for ((background,foreground),expected) in base.chunks_exact(4).zip(out.chunks_exact(4)).zip(frame.chunks_exact(4)){
             let composited=if foreground[3]==0{&background[..3]}else{&foreground[..3]};
             assert_eq!(composited,&expected[..3]);
         }
-        assert_eq!(split_foreground(&base,&frame,&mut out),Some(false));
-        assert_eq!(split_foreground(&base,&base,&mut out),Some(true));
+        assert_eq!(split_foreground(3,1,&base,&frame,&mut out),Some(Damage::None));
+        assert_eq!(split_foreground(3,1,&base,&base,&mut out),Some(Damage::Full));
         assert_eq!(out,[0;12]);
-        assert_eq!(split_foreground(&base,&frame[..8],&mut out),None);
-        assert_eq!(split_foreground(&base[..3],&frame[..3],&mut out[..3]),None);
+        assert_eq!(split_foreground(3,1,&base,&frame[..8],&mut out),None);
+        assert_eq!(split_foreground(1,1,&base[..3],&frame[..3],&mut out[..3]),None);
         assert_eq!(split_layout(1024,1024),Some(MAX_SPLIT_BYTES));
         assert!(split_layout(2048,1024).is_none());
         assert!(split_layout(0,120).is_none());
+    }
+    #[test]
+    fn split_damage_tracks_moved_and_erased_pixels_and_ignores_gdi_x(){
+        let (w,h)=(20,10);
+        let base=vec![42;w*h*4];
+        let mut frame=base.clone();
+        let mut layer=vec![0;base.len()];
+        let item=(3*w+4)*4;
+        frame[item]=7;
+        let first=PixelRect{left:4,top:3,right:5,bottom:4};
+        assert_eq!(split_foreground(w as u32,h as u32,&base,&frame,&mut layer),Some(Damage::Region(first)));
+        frame[item+3]=255; // unused GDI byte, not real alpha
+        assert_eq!(split_foreground(w as u32,h as u32,&base,&frame,&mut layer),Some(Damage::None));
+        let moved=(4*w+6)*4;
+        frame[item]=42;
+        frame[moved]=7;
+        let second=PixelRect{left:4,top:3,right:7,bottom:5};
+        assert_eq!(split_foreground(w as u32,h as u32,&base,&frame,&mut layer),Some(Damage::Region(second)));
+        let mut packed=Vec::new();
+        assert!(pack_region(w as u32,h as u32,&layer,second,&mut packed));
+        assert_eq!(packed.len(),24);
+        assert_eq!(&packed[..4],&[0,0,0,0]);
+        assert_eq!(&packed[20..24],&[7,42,42,255]);
+        frame[0]=9;
+        frame[(w*h-1)*4]=9;
+        assert_eq!(split_foreground(w as u32,h as u32,&base,&frame,&mut layer),Some(Damage::Full));
     }
     #[test]
     fn live_policy_keeps_transparent_vertical_and_performance_on_gdi(){
@@ -1855,14 +1913,15 @@ mod tests {
                 HWND(window.0),bg.dc,1,64,32,&frame).expect("live split");
             let before=presenter.foreground_surface.clone();
             let visual=presenter.material_visual.clone();
-            presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap();
+            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap(),Damage::None);
             frame[0]=42;
-            presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap();
+            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap(),Damage::Region(PixelRect{left:0,top:0,right:1,bottom:1}));
+            assert_eq!(presenter.scratch.as_slice(),&[0,0,0,0]);
             assert_eq!(presenter.foreground_surface.as_raw(),before.as_raw());
             assert_eq!(&presenter.buffers.foreground[..4],&[0,0,0,0]);
             let changed=vec![75;64*32*4];
             assert!(bg.copy_bgrx(&changed));
-            presenter.present(&sample,bg.dc,2,64,32,&changed).unwrap();
+            assert_eq!(presenter.present(&sample,bg.dc,2,64,32,&changed).unwrap(),Damage::Full);
             assert_eq!(presenter.buffers.key,2);
             assert_eq!(presenter.material_visual.as_raw(),visual.as_raw());
             assert_ne!(presenter.foreground_surface.as_raw(),before.as_raw());
