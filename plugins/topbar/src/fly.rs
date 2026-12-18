@@ -1484,6 +1484,10 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
+        // Window creation and focus can take time; count the entry only
+        // once the visible host is ready, and do not arm a closed panel.
+        if FH.get()!=hw || IsWindow(hw)==0{return;}
+        T0.set(now_ms());
         SetTimer(hw,1,1000,None);
         if animated && SetTimer(hw,3,render_profile().frame_ms(),None)==0 {
             LIVE_ALPHA.set(255);
@@ -1819,7 +1823,8 @@ unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
         let q=render_profile().glass_detail();
         if q==0.0 {fill(dc,rc,base,rad);return;}
         let tile=tile_material(base);
-        fill(dc,rc,mix(base,glass_rim_color(base,0.5,true),q),rad);
+        let edge=winrust_common::visual_material::dock_glass_rim(base,0.35,true,q);
+        fill(dc,rc,mix(base,edge,q),rad);
         fill(dc,inset(rc,1),tile,(rad-2).max(0));
         return;
     }
@@ -1848,7 +1853,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let frame=panel_frame(hw,wdc,cr.right,cr.bottom);
     let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     let q=render_profile().glass_detail();
-    let panel_edge=if dock(){mix(pal().line,glass_rim_color(pal().bg,0.5,true),q)}
+    let panel_edge=if dock(){mix(pal().line,winrust_common::visual_material::dock_glass_rim(pal().bg,0.35,true,q),q)}
         else if style().light(){mix(pal().bg,pal().dim,0.3)}else{mix(pal().bg,pal().text,0.12)};
     fill(dc,cr,panel_edge,sc(16));
     let panel=if dock(){winrust_common::visual_material::glass_body(pal().bg,pal().accent,0.5,q)}else{pal().bg};
