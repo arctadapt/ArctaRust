@@ -4622,6 +4622,14 @@ fn main() {
 
 #[cfg(not(feature = "alpha-preview-only"))]
 fn main() {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    if args.iter().any(|a|a=="--gpu-benchmark") {
+        let [flag,profile,output]=args.as_slice() else{std::process::exit(2)};
+        if flag!="--gpu-benchmark"{std::process::exit(2);}
+        let Some(profile)=profile.to_str() else{std::process::exit(2)};
+        unsafe{SetProcessDPIAware();}
+        std::process::exit(if gpu_surface::run_benchmark(profile,std::path::Path::new(output)).is_ok(){0}else{1});
+    }
     unsafe {
         // Diagnostic only: return before shell hooks, work-area or taskbar changes.
         if std::env::args().any(|a|a=="--gpu-presenter-preview" || a=="--glass-refraction-preview") {

@@ -1107,6 +1107,192 @@ impl PresenterHarness {
     }
 }
 
+
+ // Explicit controlled workload, separate from the normal shell and the
+ // restricted alpha-preview entry point. Each profile uses a fresh process.
+#[cfg(not(feature="alpha-preview-only"))]
+mod benchmark {
+    use super::{PresenterHarness,PreviewProfile};
+    use std::{io::{self,Write},path::Path,ptr::{null,null_mut},time::{Duration,Instant}};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIDevice,IDXGIAdapter3,DXGI_QUERY_VIDEO_MEMORY_INFO,
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    };
+    use windows_sys::Win32::{
+        Foundation::{HWND,FILETIME,LRESULT,WPARAM,LPARAM},
+        Graphics::Gdi::{HDC,GetDC,ReleaseDC,BeginPaint,EndPaint,PAINTSTRUCT},
+        System::{LibraryLoader::GetModuleHandleW,Threading::{GetCurrentProcess,GetProcessTimes},
+            ProcessStatus::{K32GetProcessMemoryInfo,PROCESS_MEMORY_COUNTERS}},
+        UI::WindowsAndMessaging::*,
+    };
+    const WIDTH:i32=900;
+    const HEIGHT:i32=220;
+    const FRAMES:usize=120;
+    const FRAME_US:u64=16_667;
+
+    struct Window { hwnd:HWND,dc:HDC }
+    impl Drop for Window {
+        fn drop(&mut self){unsafe{
+            ReleaseDC(self.hwnd,self.dc);
+            if IsWindow(self.hwnd)!=0 {DestroyWindow(self.hwnd);}
+        }}
+    }
+    unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
+        if msg==WM_PAINT {
+            let mut ps:PAINTSTRUCT=std::mem::zeroed();
+            BeginPaint(h,&mut ps);EndPaint(h,&ps);
+            return 0;
+        }
+        DefWindowProcW(h,msg,w,l)
+    }
+    fn open_window()->io::Result<Window>{unsafe{
+        let name:Vec<u16>="ArctaRustBenchmark".encode_utf16().chain([0]).collect();
+        let instance=GetModuleHandleW(null());
+        let wc=WNDCLASSW{lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:name.as_ptr(),..std::mem::zeroed()};
+        if RegisterClassW(&wc)==0{return Err(io::Error::last_os_error());}
+        let h=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,name.as_ptr(),name.as_ptr(),
+            WS_POPUP,32,32,WIDTH,HEIGHT,null_mut(),null_mut(),instance,null());
+        if h.is_null(){return Err(io::Error::last_os_error());}
+        let dc=GetDC(h);
+        if dc.is_null(){DestroyWindow(h);return Err(io::Error::last_os_error());}
+        ShowWindow(h,SW_SHOWNOACTIVATE);
+        Ok(Window{hwnd:h,dc})
+    }}
+    fn pump(h:HWND)->io::Result<()>{unsafe{
+        let mut msg:MSG=std::mem::zeroed();
+        for _ in 0..32 {
+            if PeekMessageW(&mut msg,h,0,0,PM_REMOVE)==0{break;}
+            if msg.message==WM_QUIT{return Err(io::Error::other("benchmark closed"));}
+            TranslateMessage(&msg);DispatchMessageW(&msg);
+        }
+        if IsWindow(h)==0{return Err(io::Error::other("benchmark closed"));}
+        Ok(())
+    }}
+    fn cpu_100ns()->Option<u64>{unsafe{
+        let mut creation:FILETIME=std::mem::zeroed();
+        let mut exit=creation;
+        let mut kernel=creation;
+        let mut user=creation;
+        if GetProcessTimes(GetCurrentProcess(),&mut creation,&mut exit,&mut kernel,&mut user)==0{return None;}
+        let ticks=|f:FILETIME|((f.dwHighDateTime as u64)<<32)|f.dwLowDateTime as u64;
+        Some(ticks(kernel).saturating_add(ticks(user)))
+    }}
+    fn working_set()->Option<u64>{unsafe{
+        let size=std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut info:PROCESS_MEMORY_COUNTERS=std::mem::zeroed();
+        info.cb=size;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(),&mut info,size)==0{return None;}
+        Some(info.WorkingSetSize as u64)
+    }}
+    fn gpu_memory(state:&PresenterHarness)->(Option<u64>,Option<u64>){unsafe{
+        let Some((sample,_))=&state.backend else{return (None,None)};
+        let Some(adapter)=sample.gpu._d3d.cast::<IDXGIDevice>().ok()
+            .and_then(|dev|dev.GetAdapter().ok())
+            .and_then(|adapter|adapter.cast::<IDXGIAdapter3>().ok()) else{return (None,None)};
+        let query=|group|{
+            let mut info=DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0,group,&mut info).ok().map(|_|info.CurrentUsage)
+        };
+        (query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL))
+    }}
+    #[derive(Default)]
+    struct Peaks { ram:Option<u64>,local:Option<u64>,nonlocal:Option<u64> }
+    impl Peaks{
+        fn sample(&mut self,state:&PresenterHarness){
+            self.ram=self.ram.max(working_set());
+            let (local,nonlocal)=gpu_memory(state);
+            self.local=self.local.max(local);
+            self.nonlocal=self.nonlocal.max(nonlocal);
+        }
+    }
+    fn value(v:Option<u64>)->String{v.map(|n|n.to_string()).unwrap_or_default()}
+    fn p95(samples:&mut [u64])->u64{
+        if samples.is_empty(){return 0;}
+        samples.sort_unstable();
+        samples[(samples.len()*95).div_ceil(100)-1]
+    }
+    fn update(state:&mut PresenterHarness,window:&Window,hover:Option<usize>)->io::Result<u64>{
+        pump(window.hwnd)?;
+        let start=Instant::now();
+        state.hover=hover;
+        let targets=state.targets();
+        for (spring,target) in state.motion.iter_mut().zip(targets){spring.step(target,FRAME_US as f32/1_000_000.0);}
+        unsafe{state.update(window.hwnd,window.dc,WIDTH,HEIGHT);}
+        Ok(start.elapsed().as_micros() as u64)
+    }
+    fn wait_until(deadline:Instant){
+        if let Some(remaining)=deadline.checked_duration_since(Instant::now()){
+            std::thread::sleep(remaining);
+        }
+    }
+    fn scenario(state:&mut PresenterHarness,window:&Window,hover:bool)->io::Result<String>{
+        state.reset_metrics();
+        let start=Instant::now();
+        let cpu_start=cpu_100ns();
+        let mut peaks=Peaks::default();
+        peaks.sample(state);
+        let mut samples=[0u64;FRAMES];
+        let mut over_budget=0;
+        for (i,sample) in samples.iter_mut().enumerate(){
+            // Every profile gets the identical input and update cadence.
+            *sample=update(state,window,if hover{Some((i/15)%6)}else{None})?;
+            if *sample>FRAME_US{over_budget+=1;}
+            if i%30==29 {peaks.sample(state);}
+            wait_until(start+Duration::from_micros((i as u64+1)*FRAME_US));
+        }
+        let elapsed=start.elapsed().as_micros();
+        let cpu=cpu_start.zip(cpu_100ns()).map(|(a,b)|b.saturating_sub(a)/10);
+        let backend=if state.backend.is_some(){"GPU"}else if state.profile.gpu(){"GDI-fallback"}else{"GDI"};
+        let mean=samples.iter().sum::<u64>()/FRAMES as u64;
+        let max=samples.iter().copied().max().unwrap_or(0);
+        let percentile=p95(&mut samples);
+        let totals=state.totals;
+        Ok(format!("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            state.profile.name(),if hover{"scripted-hover"}else{"steady-check"},backend,
+            WIDTH,HEIGHT,FRAMES,elapsed,mean,percentile,max,over_budget,value(cpu),
+            value(peaks.ram),value(peaks.local),value(peaks.nonlocal),state.metrics.rebuilds,
+            state.metrics.cache_hits,totals.full,totals.partial,totals.skipped,totals.bytes))
+    }
+    pub(crate) fn run(profile:&str,output:&Path)->io::Result<()> {
+        let profile=match profile.to_ascii_lowercase().as_str(){
+            "performance"=>PreviewProfile::Performance,"balanced"=>PreviewProfile::Balanced,
+            "aesthetic"=>PreviewProfile::Aesthetic,
+            _=>return Err(io::Error::new(io::ErrorKind::InvalidInput,"invalid benchmark profile")),
+        };
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+        let window=open_window()?;
+        let mut state=PresenterHarness::new(profile.glass());
+        state.set_profile(profile);
+        // Device initialization, initial raster and composition warm-up are
+        // excluded; each scenario measures steady-state update calls.
+        let warmup=Instant::now();
+        for i in 0..30{
+            update(&mut state,&window,None)?;
+            wait_until(warmup+Duration::from_micros((i+1)*FRAME_US));
+        }
+        let steady=scenario(&mut state,&window,false)?;
+        let hover=scenario(&mut state,&window,true)?;
+        file.write_all(b"profile,scenario,backend,width,height,updates,elapsed_us,mean_update_us,p95_update_us,max_update_us,updates_over_16667us,process_cpu_us,sampled_peak_working_set_bytes,sampled_peak_gpu_local_bytes,sampled_peak_gpu_nonlocal_bytes,rebuilds,cache_hits,full_uploads,partial_uploads,skipped_uploads,upload_bytes\n")?;
+        file.write_all(steady.as_bytes())?;
+        file.write_all(hover.as_bytes())?;
+        file.flush()
+    }
+    #[cfg(test)]
+    mod tests{
+        use super::*;
+        #[test]
+        fn percentiles_are_nearest_rank(){
+            assert_eq!(p95(&mut []),0);
+            let mut values=std::array::from_fn::<_,100,_>(|i|100-i as u64);
+            assert_eq!(p95(&mut values),95);
+            assert_eq!(p95(&mut [99]),99);
+        }
+    }
+}
+#[cfg(not(feature="alpha-preview-only"))]
+pub(super) use benchmark::run as run_benchmark;
+
 pub(super) fn presenter_preview(glass:bool){
     use windows_sys::Win32::{Foundation::*,Graphics::Gdi::*,System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
     use std::{cell::RefCell,ptr::{null,null_mut}};
