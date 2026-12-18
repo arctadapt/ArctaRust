@@ -519,9 +519,8 @@ fn glass_layer_pixels(width:u32,height:u32,bg:u32)->Option<Vec<u8>>{
     for (i,packed) in source.into_iter().enumerate(){
         let x=(i%width as usize) as f32+0.5;
         let y=(i/width as usize) as f32+0.5;
-        let dx=x-x.clamp(radius,width as f32-radius);
-        let dy=y-y.clamp(radius,height as f32-radius);
-        let edge_distance=radius-(dx*dx+dy*dy).sqrt();
+        let edge_distance=super::visual::squircle_edge_distance(
+            x,y,width as f32,height as f32,radius);
         let coverage=(edge_distance+0.5).clamp(0.0,1.0);
         let a=(coverage*255.0).round() as u8;
         // The diagnostic layer uses the same material rim as the live Dock,
