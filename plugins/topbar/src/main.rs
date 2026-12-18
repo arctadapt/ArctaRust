@@ -2627,6 +2627,17 @@ fn recent_min_match(w:HWND,pid:u32,now:u64,entry:Option<(HWND,u32,u64)>)->bool{
     entry.is_some_and(|(h,p,at)|h==w&&p==pid&&now.saturating_sub(at)<=EXPLICIT_MIN_TTL)
 }
 unsafe fn remember_min_geometry(){
+    // Do not scan buttons or query foreground geometry when the feature
+    // cannot run. Drop stale geometry when changing the render profile.
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui(){
+        LAST_MIN_GEOMETRY.set(None);
+        return;
+    }
+    let bar=BAR.load(Relaxed) as HWND;
+    if bar.is_null()||IsWindowVisible(bar)==0||FULLSCREEN.load(Relaxed){
+        LAST_MIN_GEOMETRY.set(None);
+        return;
+    }
     let w=GetForegroundWindow();
     // Only ordinary windows already represented by the primary Dock.
     if w.is_null()||!BTNS.with_borrow(|b|b.iter().take(PRIMARY_N.get()).any(|b|b.wins.contains(&w))){return;}
