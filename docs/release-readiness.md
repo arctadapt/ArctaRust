@@ -98,6 +98,37 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 - Normalize those two inherited variables for legacy child code before spawning threads. Windows path-shape tests are included as a non-elevated test target.
 - This intentionally rejects redirected roots through junctions or network locations. Existing descendant directories, ACLs, race-resistant file handles and separate plugin processes still require review. Do not interpret root validation as complete filesystem containment.
 
+## December 18 — UI stabilization candidate
+
+Freeze UI feature development at code revision `7179cd366a1d3a55f9a322fa570760c349f3413f` pending [QA run 50252741891](https://github.com/arctadapt/ArctaRust/actions/runs/50252741891). This documentation-only update does not qualify a different artifact or promote the branch. Earlier run 50249165881 failed on the squircle test's comparison syntax; commit 898483f corrected that syntax. At the time of recording, the later build and test results are pending. Do not substitute earlier passing builds for this candidate.
+
+### UI acceptance matrix
+
+All rows are unverified on interactive Windows. Execute only after the private-alpha entry gates have been met, in an independently reviewed, isolated environment. The synthetic preview cannot validate live shell behavior.
+
+| Area | Acceptance criteria |
+| --- | --- |
+| Genie restore | The original window does not appear ahead of the final thumbnail frame; one click performs one restore. Cancellation, unsupported thumbnails and disabled motion leave the ordinary restore available. |
+| Genie minimize | Native minimize remains functional. Supported DWM content follows the Dock animation; unavailable or protected content is not captured through an alternative route. No lingering overlay after completion. |
+| Fullscreen | Menu strip and Dock yield to fullscreen apps, including borderless windows; returning to the desktop restores the intended layout without obscuring input. |
+| Dock | Hover magnification and launch movement remain inside visual bounds, hit targets are stable, and moving away clears the animation. |
+| Glass | Inspect light/dark palettes, reduced motion, all three visual profiles, text contrast and GPU/GDI fallback. The squircle preview and static glass simulation are not evidence of live desktop refraction. |
+| Control Center | Volume and brightness slider positions match their values; tiles, drag reorder, media controls and long labels remain usable. |
+| Menu strip | Hover and click regions agree, media island stays inside its own zone, and the active app title remains legible. |
+| Display | Check resizing, 100/125/150/200 percent DPI, narrow layouts, monitor changes and top/bottom/side placement. |
+| Recovery | No unresponsive overlay, orphaned window, leaked handles or lost native taskbar/work area. Use the separate reviewed recovery protocol; stop on instability. |
+
+### Benchmark acceptance
+
+- Compare the same code revision, hardware, workload, display settings and renderer configuration. Record actual GPU/GDI backend, not just the selected profile. Repeat equal-duration idle and interaction samples; report variation, not a single best run.
+- The synthetic presenter benchmark includes CPU time, sampled working set, sampled DXGI memory, update-time percentiles, scheduling lateness, backend update counts and texture upload totals. The scheduling metric is not presentation latency; sampled video memory is not GPU utilization. No measured results are recorded yet.
+- The existing passive shell sampler measures process CPU, private memory, working set, handles and threads. Do not sum working sets as unique memory. Compare with a separately reviewed baseline and record any rendering fallback.
+- Keep live shell resource measurements separate from synthetic diagnostic results. No performance superiority claim against WacOS is supported until comparable measurements exist.
+
+### Exit decision
+
+The next action after candidate CI is an independent binary/security review and an approved isolated visual test, not a new feature batch. Any new source fix needs its own exact-revision QA run. No production release, installer approval, updater activation or merge to the default branch is implied.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
