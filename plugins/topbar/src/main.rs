@@ -998,7 +998,10 @@ unsafe fn place(hwnd: HWND) {
     // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
     let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
-    SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    let composition_only=(GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)&WS_EX_NOREDIRECTIONBITMAP!=0;
+    // Composition-only windows cannot rely on DWM's redirected corner
+    // rounding. Retain the Dock's existing pill-shaped region and hit area.
+    SetWindowRgn(hwnd, if dock() && (!dwm || composition_only) { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
@@ -3265,6 +3268,7 @@ unsafe fn paint(hwnd: HWND) {
     if wdc.is_null() || cr.right<=0 || h<=0 {
         KillTimer(hwnd,4);
         EndPaint(hwnd,&ps);
+        if wdc.is_null(){gpu_surface::disable_live(hwnd);}
         return;
     }
     let frame=take_frame(wdc,cr.right,h,dock());
@@ -4699,15 +4703,27 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        // Experimental per-session opt-in. Default startup and transparent
-        // Dock continue to use the original layered GDI window.
-        let split_requested=std::env::args().any(|a|a=="--gpu-glass-dock");
-        let gpu_requested=(split_requested || std::env::args().any(|a|a=="--gpu-dock")) && gpu_surface::live_eligible();
+        // All GPU modes are per-session opt-in. Only the deliberately
+        // translucent mode requests a composition-only HWND, after the
+        // private-window recovery probe has accepted the style conversion.
+        let requested=gpu_surface::LiveMode::from_flags(
+            std::env::args().any(|a|a=="--gpu-dock"),
+            std::env::args().any(|a|a=="--gpu-glass-dock"),
+            std::env::args().any(|a|a=="--gpu-translucent-dock"));
+        let gpu_mode=requested.filter(|&mode|gpu_surface::live_eligible_for(mode)
+            && (mode!=gpu_surface::LiveMode::Translucent || gpu_surface::translucent_fallback_probe()));
         let base_ex=WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
-        let mut hwnd=CreateWindowExW(base_ex|if gpu_requested{0}else{WS_EX_LAYERED},class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
-        if hwnd.is_null() && gpu_requested {
+        let renderer_ex=match gpu_mode{
+            Some(gpu_surface::LiveMode::Translucent)=>WS_EX_NOREDIRECTIONBITMAP,
+            Some(_)=>0,
+            None=>WS_EX_LAYERED,
+        };
+        let mut hwnd=CreateWindowExW(base_ex|renderer_ex,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
+        if hwnd.is_null() && gpu_mode.is_some() {
             hwnd=CreateWindowExW(base_ex|WS_EX_LAYERED,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
-        }else if !hwnd.is_null() && gpu_requested {gpu_surface::register_live(hwnd,split_requested);}
+        }else if !hwnd.is_null() {
+            if let Some(mode)=gpu_mode{gpu_surface::register_live(hwnd,mode);}
+        }
         // Do not hide Explorer or reserve work area if our window failed.
         if hwnd.is_null(){return;}
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.

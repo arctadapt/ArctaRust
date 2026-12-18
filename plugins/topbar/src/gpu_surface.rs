@@ -130,20 +130,25 @@ impl Gpu {
     }
 
     /// Attach two independently reusable surfaces to the live Dock's own HWND.
-    /// Unlike the isolated opacity preview, the live material remains opaque.
-    fn attach_live_layers(self,hwnd:HWND,base:&IDCompositionSurface,foreground:&IDCompositionSurface)->Result<(Sample,IDCompositionVisual2)>{
+    /// The optional opacity affects only the material visual.
+    fn attach_live_layers(self,hwnd:HWND,base:&IDCompositionSurface,foreground:&IDCompositionSurface,opacity:Option<u8>)->Result<(Sample,IDCompositionVisual2)>{
         unsafe{
             let root=self.desktop.CreateVisual()?;
             let material=self.desktop.CreateVisual()?;
             let content=self.desktop.CreateVisual()?;
             material.SetContent(base)?;
             content.SetContent(foreground)?;
+            let translucent=if let Some(percent)=opacity{
+                let visual:IDCompositionVisual3=material.cast()?;
+                visual.SetOpacity2(material_opacity(percent).ok_or_else(||Error::from_hresult(E_INVALIDARG))?)?;
+                Some(visual)
+            }else{None};
             root.AddVisual(&material,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
             root.AddVisual(&content,true,&material)?;
             let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok((Sample{gpu:self,target,_root:root,content:Some(content),bridge:None,material:None},material))
+            Ok((Sample{gpu:self,target,_root:root,content:Some(content),bridge:None,material:translucent},material))
         }
     }
 
@@ -1500,20 +1505,29 @@ struct SplitPresenter{
     material_visual:IDCompositionVisual2,
     foreground_surface:IDCompositionSurface,
     scratch:Vec<u8>,
+    opacity:Option<u8>,
 }
 impl SplitPresenter{
-    unsafe fn start(gpu:Gpu,hwnd:HWND,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8])->Result<(Sample,Self)>{
+    unsafe fn start(gpu:Gpu,hwnd:HWND,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8],opacity:Option<u8>)->Result<(Sample,Self)>{
         let buffers=SplitBuffers::new(background,key,w,h,pixels)?;
         let (base,foreground_surface)=buffers.surfaces(&gpu)?;
-        let (sample,material_visual)=gpu.attach_live_layers(hwnd,&base,&foreground_surface)?;
-        Ok((sample,Self{buffers,material_visual,foreground_surface,scratch:Vec::new()}))
+        let (sample,material_visual)=gpu.attach_live_layers(hwnd,&base,&foreground_surface,opacity)?;
+        Ok((sample,Self{buffers,material_visual,foreground_surface,scratch:Vec::new(),opacity}))
     }
-    unsafe fn present(&mut self,sample:&Sample,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8])->Result<Damage>{
-        if background.is_null() || key==0{return Err(Error::from_hresult(E_INVALIDARG));}
+    unsafe fn present(&mut self,sample:&Sample,background:windows_sys::Win32::Graphics::Gdi::HDC,key:u64,w:u32,h:u32,pixels:&[u8],opacity:Option<u8>)->Result<Damage>{
+        if background.is_null() || key==0 || self.opacity.is_some()!=opacity.is_some(){return Err(Error::from_hresult(E_INVALIDARG));}
+        let opacity_changed=self.opacity!=opacity;
+        if opacity_changed{
+            let value=opacity.and_then(material_opacity).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+            sample.material.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?.SetOpacity2(value)?;
+        }
         if self.buffers.matches(w,h,key){
             let damage=split_foreground(w,h,&self.buffers.base,pixels,&mut self.buffers.foreground).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
             match damage{
-                Damage::None=>return Ok(Damage::None),
+                Damage::None=>{
+                    if opacity_changed{sample.gpu.desktop.Commit()?;self.opacity=opacity;}
+                    return Ok(Damage::None);
+                }
                 Damage::Full=>sample.gpu.write_region_mode(&self.foreground_surface,w,h,None,&self.buffers.foreground,true)?,
                 Damage::Region(rect)=>{
                     let bytes=(rect.right-rect.left) as usize*(rect.bottom-rect.top) as usize*4;
@@ -1523,6 +1537,7 @@ impl SplitPresenter{
                 }
             }
             sample.gpu.desktop.Commit()?;
+            self.opacity=opacity;
             Ok(damage)
         }else{
             let buffers=SplitBuffers::new(background,key,w,h,pixels)?;
@@ -1533,6 +1548,7 @@ impl SplitPresenter{
             sample.gpu.desktop.Commit()?;
             self.buffers=buffers;
             self.foreground_surface=foreground;
+            self.opacity=opacity;
             // The old scratch allocation is unnecessary after resize or
             // palette changes. Rebuild the small region buffer on demand.
             self.scratch=Vec::new();
@@ -1542,31 +1558,52 @@ impl SplitPresenter{
 }
 enum LivePresenter{Flat(PixelPresenter),Split(SplitPresenter)}
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum LiveMode{Flat,Split,Translucent}
+impl LiveMode{
+    pub(super) fn from_flags(flat:bool,split:bool,translucent:bool)->Option<Self>{
+        if translucent{Some(Self::Translucent)}else if split{Some(Self::Split)}else if flat{Some(Self::Flat)}else{None}
+    }
+    fn material_percent(self,saved:u8)->Option<u8>{
+        (self==Self::Translucent).then_some(saved)
+    }
+}
+/// Conservative range until foreground antialias coverage is independently
+/// recovered from GDI. Lower opacity still uses the normal layered GDI path.
+fn material_opacity(percent:u8)->Option<f32>{
+    (80..=100).contains(&percent).then(||f32::from(percent)/100.0)
+}
+
 // Only the primary, explicitly selected Dock may own this presenter.
 // Secondary bars and flyouts retain the original layered GDI backend.
 thread_local! {
     static LIVE_HWND:std::cell::Cell<windows_sys::Win32::Foundation::HWND>=const{std::cell::Cell::new(std::ptr::null_mut())};
     static LIVE:std::cell::RefCell<Option<(Sample,LivePresenter)>>=const{std::cell::RefCell::new(None)};
-    static LIVE_SPLIT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static LIVE_MODE:std::cell::Cell<LiveMode>=const{std::cell::Cell::new(LiveMode::Flat)};
 }
-fn live_policy(dock:bool,vertical:bool,opacity:u8,performance:bool)->bool{
-    dock && !vertical && opacity==100 && !performance
+fn live_policy(mode:LiveMode,dock:bool,vertical:bool,opacity:u8,performance:bool)->bool{
+    dock && !vertical && !performance && match mode{
+        LiveMode::Flat|LiveMode::Split=>opacity==100,
+        LiveMode::Translucent=>material_opacity(opacity).is_some(),
+    }
 }
-pub(super) fn live_eligible()->bool{
-    live_policy(super::dock(),super::vert(),winrust_common::style::bar_opacity() as u8,super::visual_profile()==super::VisualProfile::Performance)
+pub(super) fn live_eligible_for(mode:LiveMode)->bool{
+    live_policy(mode,super::dock(),super::vert(),winrust_common::style::bar_opacity(),super::visual_profile()==super::VisualProfile::Performance)
 }
-pub(super) fn register_live(hwnd:windows_sys::Win32::Foundation::HWND,split:bool){LIVE_HWND.set(hwnd);LIVE_SPLIT.set(split);}
+pub(super) fn live_eligible()->bool{live_eligible_for(LIVE_MODE.get())}
+pub(super) fn register_live(hwnd:windows_sys::Win32::Foundation::HWND,mode:LiveMode){LIVE_HWND.set(hwnd);LIVE_MODE.set(mode);}
 pub(super) fn is_live_window(hwnd:windows_sys::Win32::Foundation::HWND)->bool{
     !hwnd.is_null() && LIVE_HWND.get()==hwnd
 }
 pub(super) fn live_status(hwnd:windows_sys::Win32::Foundation::HWND)->&'static str{
     if !is_live_window(hwnd){"Renderer: native GDI"}
+    else if LIVE.with_borrow(|state|matches!(state.as_ref(),Some((_,LivePresenter::Split(p))) if p.opacity.is_some())){"Renderer: experimental GPU translucent glass"}
     else if LIVE.with_borrow(|state|matches!(state.as_ref(),Some((_,LivePresenter::Split(_))))){ "Renderer: experimental GPU glass layers" }
     else if LIVE.with_borrow(|state|state.is_some()){"Renderer: experimental GPU active"}
     else{"Renderer: GPU waiting for visible Dock"}
 }
 pub(super) fn release_live(){drop(LIVE.take());}
-pub(super) fn unregister_live(hwnd:windows_sys::Win32::Foundation::HWND){if is_live_window(hwnd){LIVE_HWND.set(std::ptr::null_mut());LIVE_SPLIT.set(false);release_live();}}
+pub(super) fn unregister_live(hwnd:windows_sys::Win32::Foundation::HWND){if is_live_window(hwnd){LIVE_HWND.set(std::ptr::null_mut());LIVE_MODE.set(LiveMode::Flat);release_live();}}
 /// The existing one-second shell tick checks device health even when the
 /// cached frame is unchanged. No new worker or timer is needed.
 pub(super) unsafe fn check_live_health(hwnd:windows_sys::Win32::Foundation::HWND){
@@ -1575,23 +1612,54 @@ pub(super) unsafe fn check_live_health(hwnd:windows_sys::Win32::Foundation::HWND
     if failed || !live_eligible(){
         disable_live(hwnd);
         windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);
+    }else if LIVE_MODE.get()==LiveMode::Translucent{
+        let opacity=winrust_common::style::bar_opacity();
+        let changed=LIVE.with_borrow(|state|matches!(state.as_ref(),Some((_,LivePresenter::Split(p))) if p.opacity!=Some(opacity)));
+        if changed{windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);}
     }
 }
+/// Restore normal redirected layered rendering while preserving unrelated
+/// extended styles. Verify the style and actual Win32 fallback results.
+unsafe fn restore_layered_window(hwnd:windows_sys::Win32::Foundation::HWND,opacity:u8)->bool{
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let style=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
+    let desired=(style&!WS_EX_NOREDIRECTIONBITMAP)|WS_EX_LAYERED;
+    SetWindowLongW(hwnd,GWL_EXSTYLE,desired as i32);
+    let actual=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
+    if actual&(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED)!=WS_EX_LAYERED{return false;}
+    if SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED)==0{return false;}
+    SetLayeredWindowAttributes(hwnd,0,(255*u32::from(opacity.min(100))/100) as u8,LWA_ALPHA)!=0
+}
+
+/// Before touching the actual taskbar, probe fallback on a hidden private
+/// window. Rejected conversion leaves the normal Dock startup unchanged.
+pub(super) unsafe fn translucent_fallback_probe()->bool{
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use std::ptr::{null,null_mut};
+    let class:Vec<u16>="STATIC".encode_utf16().chain([0]).collect();
+    let hwnd=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,class.as_ptr(),null(),
+        WS_POPUP,0,0,32,16,null_mut(),null_mut(),null_mut(),null());
+    if hwnd.is_null(){return false;}
+    let style=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
+    let ok=style&WS_EX_NOREDIRECTIONBITMAP!=0 && restore_layered_window(hwnd,85);
+    DestroyWindow(hwnd);
+    ok
+}
+
 /// Disable GPU for this session on any error or incompatible settings.
 /// Keep the same HWND, input, geometry and normal taskbar recovery.
 pub(super) unsafe fn disable_live(hwnd:windows_sys::Win32::Foundation::HWND){
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     if !is_live_window(hwnd){return;}
     LIVE_HWND.set(std::ptr::null_mut());
-    LIVE_SPLIT.set(false);
+    LIVE_MODE.set(LiveMode::Flat);
     release_live();
-    let style=GetWindowLongW(hwnd,GWL_EXSTYLE) as u32;
-    SetWindowLongW(hwnd,GWL_EXSTYLE,(style|WS_EX_LAYERED) as i32);
-    SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
-    super::settings::apply_opacity(hwnd);
-    // Repaint the normal redirected surface even if the failing frame was
-    // not inside WM_PAINT (e.g. idle health check or settings change).
-    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);
+    if restore_layered_window(hwnd,winrust_common::style::bar_opacity()){
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd,std::ptr::null(),0);
+    }else{
+        // Normal WM_DESTROY cleanup restores Explorer's taskbar and work area.
+        PostMessageW(hwnd,WM_CLOSE,0,0);
+    }
 }
 /// The live Dock's own, already-rendered DIB. No screen capture or
 /// foreign-window content. False means the caller must paint normally.
@@ -1600,6 +1668,8 @@ pub(super) unsafe fn present_live(hwnd:windows_sys::Win32::Foundation::HWND,fram
     if !live_eligible(){disable_live(hwnd);return false;}
     let (w,h)=(frame.width as u32,frame.height as u32);
     let Some(pixels)=frame.bgrx()else{disable_live(hwnd);return false;};
+    let mode=LIVE_MODE.get();
+    let opacity=mode.material_percent(winrust_common::style::bar_opacity());
     let mut current=LIVE.take();
     let result=(||->Result<()>{
         if let Some((sample,presenter))=current.as_mut(){
@@ -1609,12 +1679,12 @@ pub(super) unsafe fn present_live(hwnd:windows_sys::Win32::Foundation::HWND,fram
                     let visual=sample.content.as_ref().ok_or_else(||Error::from_hresult(E_FAIL))?;
                     p.present(&sample.gpu,visual,w,h,pixels)?;
                 }
-                LivePresenter::Split(p)=>{p.present(sample,background,key,w,h,pixels)?;}
+                LivePresenter::Split(p)=>{p.present(sample,background,key,w,h,pixels,opacity)?;}
             }
         }else{
             let gpu=Gpu::try_new()?;
-            if LIVE_SPLIT.get(){
-                let (sample,presenter)=SplitPresenter::start(gpu,HWND(hwnd),background,key,w,h,pixels)?;
+            if mode!=LiveMode::Flat{
+                let (sample,presenter)=SplitPresenter::start(gpu,HWND(hwnd),background,key,w,h,pixels,opacity)?;
                 current=Some((sample,LivePresenter::Split(presenter)));
             }else{
                 let presenter=PixelPresenter::new(&gpu,w,h,pixels,true)?;
@@ -1744,11 +1814,27 @@ mod tests {
     }
     #[test]
     fn live_policy_keeps_transparent_vertical_and_performance_on_gdi(){
-        assert!(live_policy(true,false,100,false));
-        assert!(!live_policy(true,false,94,false));
-        assert!(!live_policy(true,true,100,false));
-        assert!(!live_policy(true,false,100,true));
-        assert!(!live_policy(false,false,100,false));
+        for mode in [LiveMode::Flat,LiveMode::Split]{
+            assert!(live_policy(mode,true,false,100,false));
+            assert!(!live_policy(mode,true,false,94,false));
+            assert!(!live_policy(mode,true,true,100,false));
+            assert!(!live_policy(mode,true,false,100,true));
+            assert!(!live_policy(mode,false,false,100,false));
+        }
+        assert_eq!(LiveMode::from_flags(false,false,false),None);
+        assert_eq!(LiveMode::from_flags(true,false,false),Some(LiveMode::Flat));
+        assert_eq!(LiveMode::from_flags(true,true,false),Some(LiveMode::Split));
+        assert_eq!(LiveMode::from_flags(true,true,true),Some(LiveMode::Translucent));
+        for opacity in [80,85,92,100]{
+            assert!(live_policy(LiveMode::Translucent,true,false,opacity,false));
+            assert_eq!(material_opacity(opacity),Some(f32::from(opacity)/100.0));
+            assert!(!live_policy(LiveMode::Translucent,true,false,opacity,true));
+        }
+        for opacity in [0,30,70,79,101,255]{
+            assert!(!live_policy(LiveMode::Translucent,true,false,opacity,false));
+        }
+        assert!(!live_policy(LiveMode::Translucent,true,true,85,false));
+        assert!(!live_policy(LiveMode::Translucent,false,false,85,false));
     }
     #[test]
     fn overlay_position_matches_tile_and_hides_outside_client() {
@@ -1910,22 +1996,53 @@ mod tests {
             let mut frame=base.clone();
             frame[0]=60;
             let (sample,mut presenter)=SplitPresenter::start(Gpu::try_new().expect("hardware GPU"),
-                HWND(window.0),bg.dc,1,64,32,&frame).expect("live split");
+                HWND(window.0),bg.dc,1,64,32,&frame,None).expect("live split");
             let before=presenter.foreground_surface.clone();
             let visual=presenter.material_visual.clone();
-            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap(),Damage::None);
+            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame,None).unwrap(),Damage::None);
             frame[0]=42;
-            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame).unwrap(),Damage::Region(PixelRect{left:0,top:0,right:1,bottom:1}));
+            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame,None).unwrap(),Damage::Region(PixelRect{left:0,top:0,right:1,bottom:1}));
             assert_eq!(presenter.scratch.as_slice(),&[0,0,0,0]);
             assert_eq!(presenter.foreground_surface.as_raw(),before.as_raw());
             assert_eq!(&presenter.buffers.foreground[..4],&[0,0,0,0]);
             let changed=vec![75;64*32*4];
             assert!(bg.copy_bgrx(&changed));
-            assert_eq!(presenter.present(&sample,bg.dc,2,64,32,&changed).unwrap(),Damage::Full);
+            assert_eq!(presenter.present(&sample,bg.dc,2,64,32,&changed,None).unwrap(),Damage::Full);
             assert_eq!(presenter.buffers.key,2);
             assert_eq!(presenter.material_visual.as_raw(),visual.as_raw());
             assert_ne!(presenter.foreground_surface.as_raw(),before.as_raw());
             sample.gpu.desktop.WaitForCommitCompletion().unwrap();
+        }
+    }
+    #[test]
+    #[ignore = "requires a hardware GPU and interactive Windows compositor"]
+    fn native_translucent_live_style_and_opacity_smoke(){
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use std::ptr::{null,null_mut};
+        struct TestWindow(windows_sys::Win32::Foundation::HWND);
+        impl Drop for TestWindow{fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
+        unsafe{
+            assert!(translucent_fallback_probe());
+            let class:Vec<u16>="STATIC".encode_utf16().chain([0]).collect();
+            let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,class.as_ptr(),null(),WS_POPUP,
+                0,0,64,32,null_mut(),null_mut(),null_mut(),null());
+            assert!(!hwnd.is_null());
+            let window=TestWindow(hwnd);
+            let mut bg=super::super::FrameBuffer::new(null_mut(),64,32,true).expect("private background");
+            let base=vec![42;64*32*4];
+            assert!(bg.copy_bgrx(&base));
+            let mut frame=base.clone();
+            frame[0]=60;
+            let (sample,mut presenter)=SplitPresenter::start(Gpu::try_new().expect("hardware GPU"),
+                HWND(window.0),bg.dc,1,64,32,&frame,Some(85)).expect("translucent layers");
+            let original=presenter.foreground_surface.clone();
+            assert_eq!(presenter.present(&sample,bg.dc,1,64,32,&frame,Some(92)).unwrap(),Damage::None);
+            assert_eq!(presenter.opacity,Some(92));
+            assert_eq!(original.as_raw(),presenter.foreground_surface.as_raw());
+            assert!(presenter.present(&sample,bg.dc,1,64,32,&frame,Some(70)).is_err());
+            sample.gpu.desktop.WaitForCommitCompletion().unwrap();
+            drop(presenter);drop(sample);
+            assert!(restore_layered_window(window.0,85));
         }
     }
     #[test]
