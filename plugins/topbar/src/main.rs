@@ -41,7 +41,7 @@ mod compositor;
 mod gpu_surface;
 mod refraction;
 mod menubar;
-use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_base_size, Spring};
+use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -2295,6 +2295,8 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
+            DOCK_POINTER.set(None);
+            DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
             DOCK_TICK.set(false);KillTimer(hwnd,4); // no paint animation for an invisible bar
             release_frame();
         }
@@ -3460,7 +3462,7 @@ unsafe fn paint(hwnd: HWND) {
                 (sc(1), 0.0, sc(12))
             };
             let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
-            let base_size = if dock() && animate_ui() { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
+            let base_size = if dock() { visual::dock_profile_base_size(icon_px(),capacity,amount) } else { icon_px().min(l.bw - sc(6)) };
             let jump = match (launch,b.pin) {
                 (Some((id,start)),Some(index)) if PINS.with_borrow(|pins|pins.get(index).is_some_and(|p|key_of(&p.lnk)==id)) => {
                     BUSY.set(true);
@@ -3474,7 +3476,11 @@ unsafe fn paint(hwnd: HWND) {
             let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
                 let rise = lift as f32*th*(1.0-jump) + sc(9) as f32*jump;
-                let iy = (mid - isz / 2 - sc(2) - rise.round() as i32).max(top);
+                let iy = if dock() {
+                    visual::dock_icon_top(top,bot-sc(6),isz,rise.round() as i32)
+                } else {
+                    (mid - isz / 2 - sc(2) - rise.round() as i32).max(top)
+                };
                 DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if dock() && !b.wins.is_empty() {
