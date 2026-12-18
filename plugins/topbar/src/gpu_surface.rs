@@ -1641,7 +1641,10 @@ fn pack_region(width:u32,height:u32,pixels:&[u8],rect:PixelRect,out:&mut Vec<u8>
     let Some((pitch,len))=frame_layout(width,height)else{return false};
     if pixels.len()!=len || !rect.inside(width,height){return false;}
     let row=(rect.right-rect.left) as usize*4;
+    let Some(bytes)=row.checked_mul((rect.bottom-rect.top) as usize)else{return false;};
     out.clear();
+    // Amortize growth across hover frames and handle allocation failure.
+    if out.try_reserve(bytes).is_err(){return false;}
     for y in rect.top..rect.bottom {
         let offset=y as usize*pitch as usize+rect.left as usize*4;
         out.extend_from_slice(&pixels[offset..offset+row]);
@@ -1769,6 +1772,10 @@ fn split_foreground_mode(width:u32,height:u32,base:&[u8],frame:&[u8],out:&mut[u8
     let stride=width as usize*4;
     let mut rect=PixelRect{left:width,top:height,right:0,bottom:0};
     for (y,((base_row,frame_row),out_row)) in base.chunks_exact(stride).zip(frame.chunks_exact(stride)).zip(out.chunks_exact_mut(stride)).enumerate(){
+        // Completely unchanged clear rows need neither per-pixel alpha
+        // reconstruction nor edge-neighbor checks. A previously drawn row
+        // still goes through the normal path to erase its old foreground.
+        if base_row==frame_row && out_row.iter().all(|&b|b==0){continue;}
         for (x,((background,pixel),dst)) in base_row.chunks_exact(4).zip(frame_row.chunks_exact(4)).zip(out_row.chunks_exact_mut(4)).enumerate(){
             let next=if background[..3]==pixel[..3]{[0,0,0,0]}
                 else if recover_edges && edge_neighbor(base,frame,x,y,width as usize,height as usize){estimated_edge(background,pixel)}
@@ -1872,8 +1879,6 @@ impl SplitPresenter{
                 }
                 Damage::Full=>sample.gpu.write_region_mode(&self.foreground_surface,w,h,None,&self.buffers.foreground,true)?,
                 Damage::Region(rect)=>{
-                    let bytes=(rect.right-rect.left) as usize*(rect.bottom-rect.top) as usize*4;
-                    self.scratch.try_reserve_exact(bytes.saturating_sub(self.scratch.len())).map_err(|_|Error::from_hresult(E_FAIL))?;
                     if !pack_region(w,h,&self.buffers.foreground,rect,&mut self.scratch){return Err(Error::from_hresult(E_INVALIDARG));}
                     sample.gpu.write_region_mode(&self.foreground_surface,w,h,Some(rect),&self.scratch,true)?;
                 }
@@ -1890,12 +1895,13 @@ impl SplitPresenter{
             self.material_visual.SetContent(&base)?;
             visual.SetContent(&foreground)?;
             sample.gpu.desktop.Commit()?;
+            let resized=(self.buffers.width,self.buffers.height)!=(w,h);
             self.buffers=buffers;
             self.foreground_surface=foreground;
             self.opacity=opacity;
-            // The old scratch allocation is unnecessary after resize or
-            // palette changes. Rebuild the small region buffer on demand.
-            self.scratch=Vec::new();
+            // Keep scratch capacity on palette-only updates. Release it
+            // on resize so a smaller Dock does not retain an oversized buffer.
+            if resized{self.scratch=Vec::new();}else{self.scratch.clear();}
             self.uploads.record(w,h,Damage::Full);
             self.material_uploads=self.material_uploads.saturating_add(1);
             self.material_bytes=self.material_bytes.saturating_add(u64::from(w)*u64::from(h)*4);
@@ -2147,6 +2153,21 @@ mod tests {
         assert_eq!(split_layout(1024,1024),Some(MAX_SPLIT_BYTES));
         assert!(split_layout(2048,1024).is_none());
         assert!(split_layout(0,120).is_none());
+    }
+    #[test]
+    fn clear_row_fast_path_still_erases_previous_foreground(){
+        let (w,h)=(8u32,4u32);
+        let base=vec![42u8;(w*h*4) as usize];
+        let mut frame=base.clone();
+        let mut out=vec![0u8;base.len()];
+        assert_eq!(split_foreground_mode(w,h,&base,&frame,&mut out,true),Some(Damage::None));
+        let p=((2*w+3)*4) as usize;
+        frame[p]=200;
+        assert_eq!(split_foreground_mode(w,h,&base,&frame,&mut out,true),Some(Damage::Region(PixelRect{left:3,top:2,right:4,bottom:3})));
+        frame[p]=base[p];
+        assert_eq!(split_foreground_mode(w,h,&base,&frame,&mut out,true),Some(Damage::Region(PixelRect{left:3,top:2,right:4,bottom:3})));
+        assert!(out.iter().all(|&b|b==0));
+        assert_eq!(split_foreground_mode(w,h,&base,&frame,&mut out,true),Some(Damage::None));
     }
     #[test]
     fn split_damage_tracks_moved_and_erased_pixels_and_ignores_gdi_x(){
