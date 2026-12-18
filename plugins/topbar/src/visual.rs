@@ -108,6 +108,18 @@ pub(super) fn dock_base_size(requested: i32, capacity: i32) -> i32 {
     requested.min((capacity.max(1) as f32 / 1.28).floor() as i32).max(1)
 }
 
+/// Reserve only the zoom headroom that the selected profile can use.
+pub(super) fn dock_profile_base_size(requested:i32,capacity:i32,amount:f32)->i32{
+    let amount=amount.clamp(0.0,1.0);
+    requested.min((capacity.max(1) as f32/(1.0+0.28*amount)).floor() as i32).max(1)
+}
+
+/// Magnification grows from a shared lower baseline, while launch
+/// movement lifts the entire icon. Neither changes the input slot.
+pub(super) fn dock_icon_top(top:i32,bottom:i32,size:i32,lift:i32)->i32{
+    bottom.saturating_sub(size.max(1)).saturating_sub(lift.max(0)).max(top)
+}
+
 pub(super) fn glass_tile_color(base: u32, bg: u32) -> u32 {
     let dark = (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384;
     mix(base, rgb(255, 255, 255), if dark { 0.10 } else { 0.42 })
@@ -133,6 +145,20 @@ mod geometry_tests {
             assert!((base as f32 * 1.28) as i32 <= capacity);
         }
         assert_eq!(dock_base_size(24, 40), 24);
+    }
+    #[test]
+    fn headroom_is_profile_specific_and_icons_share_baseline(){
+        for capacity in 2..100 {
+            for amount in [0.0,0.75,1.0] {
+                let base=dock_profile_base_size(64,capacity,amount);
+                assert!((base as f32*(1.0+0.28*amount)) as i32<=capacity);
+            }
+            assert!(dock_profile_base_size(64,capacity,0.75)>=dock_profile_base_size(64,capacity,1.0));
+        }
+        assert_eq!(dock_icon_top(6,50,24,0)+24,50);
+        assert_eq!(dock_icon_top(6,50,36,0)+36,50);
+        assert_eq!(dock_icon_top(6,50,24,8)+24,42);
+        assert_eq!(dock_icon_top(6,50,44,10),6);
     }
     #[test]
     fn glass_tile_tracks_palette_luminance() {
