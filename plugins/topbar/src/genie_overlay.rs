@@ -185,11 +185,13 @@ thread_local!{
     static ACTIVE:Cell<Option<Transition>>=const{Cell::new(None)};
     static REGISTERED:Cell<bool>=const{Cell::new(false)};
     static THUMBNAILS:RefCell<Option<ThumbnailBands>>=const{RefCell::new(None)};
+    static GPU_FEEDBACK:RefCell<Option<gpu_surface::GpuGenie>>=const{RefCell::new(None)};
 }
 
 pub(super) unsafe fn stop(){
     if let Some(t)=ACTIVE.replace(None){
         drop(THUMBNAILS.take());
+        drop(GPU_FEEDBACK.take());
         KillTimer(t.window,1);
         DestroyWindow(t.window);
     }
@@ -205,6 +207,36 @@ pub(super) unsafe fn start_restore(plan:Plan,source:HWND)->bool{
     let Some(pid)=source_allowed(source)else{return false;};
     start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}))
 }
+// A separate transparent composition host is only used for synthetic
+// minimize feedback when the user already has an active GPU Dock.
+unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE)->bool{
+    if !gpu_surface::genie_available(){return false;}
+    let r=plan.host;
+    let window=CreateWindowExW(
+        WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,
+        class.as_ptr(),null(),WS_POPUP|WS_DISABLED,
+        r.left,r.top,r.right-r.left,r.bottom-r.top,
+        null_mut(),null_mut(),instance,null());
+    if window.is_null(){return false;}
+    let Some(gpu)=gpu_surface::prepare_genie_feedback(window,plan.source,plan.slot)else{
+        DestroyWindow(window);return false;
+    };
+    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction:Direction::Minimize,
+        restore:None,final_frame_at:None}));
+    GPU_FEEDBACK.set(Some(gpu));
+    if SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{stop();return false;}
+    if ACTIVE.get().is_none_or(|a|a.window!=window){return false;}
+    let committed=GPU_FEEDBACK.with_borrow(|g|g.as_ref().is_some_and(|g|g.commit()));
+    if !committed{stop();return false;}
+    let Some(mut active)=ACTIVE.get().filter(|a|a.window==window)else{return false;};
+    active.began=now_ms();
+    ACTIVE.set(Some(active));
+    // The compositor animates autonomously. Poll only for cancellation,
+    // device removal and completion, not for rendering every frame.
+    if SetTimer(window,1,16,None)==0{stop();return false;}
+    true
+}
 unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>)->bool{
     stop();
     let class=wide("ArctaRustGenieProxy");
@@ -214,6 +246,7 @@ unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest
         if RegisterClassW(&wc)==0{return false;}
         REGISTERED.set(true);
     }
+    if restore.is_none() && start_gpu_feedback(plan,&class,instance){return true;}
     let r=plan.host;
     // DWM draws the restore thumbnails into a regular top-level host.
     // Its region excludes the surrounding desktop and it cannot take focus.
@@ -313,6 +346,9 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
                 let elapsed=now_ms().saturating_sub(t.began);
                 if t.restore.is_some(){restore_tick(t,elapsed);}
                 else if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                else if GPU_FEEDBACK.with_borrow(|g|g.is_some()){
+                    if !GPU_FEEDBACK.with_borrow(|g|g.as_ref().is_some_and(|g|g.healthy())){stop();}
+                }
                 else if SetLayeredWindowAttributes(h,KEY,t.direction.opacity(elapsed),LWA_COLORKEY|LWA_ALPHA)==0{stop();}
                 else{
                     InvalidateRect(h,null(),0);
@@ -325,7 +361,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             let dc=BeginPaint(h,&mut ps);
             let mut rc:RECT=zeroed();
             GetClientRect(h,&mut rc);
-            if !dc.is_null(){
+            if !dc.is_null() && !GPU_FEEDBACK.with_borrow(|g|g.is_some()){
                 let transition=ACTIVE.get().filter(|t|t.window==h);
                 let restoring=transition.is_some_and(|t|t.restore.is_some());
                 solid(dc,rc,if restoring{rgb(28,32,38)}else{KEY});
@@ -348,7 +384,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             0
         }
         WM_CLOSE=>{if ACTIVE.get().is_some_and(|t|t.window==h){stop();}else{DestroyWindow(h);}0}
-        WM_DESTROY=>{KillTimer(h,1);if ACTIVE.get().is_some_and(|t|t.window==h){ACTIVE.set(None);drop(THUMBNAILS.take());}0}
+        WM_DESTROY=>{KillTimer(h,1);if ACTIVE.get().is_some_and(|t|t.window==h){ACTIVE.set(None);drop(THUMBNAILS.take());drop(GPU_FEEDBACK.take());}0}
         _=>DefWindowProcW(h,msg,w,l),
     }
 }
