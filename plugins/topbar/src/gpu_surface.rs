@@ -17,6 +17,7 @@ use windows::Win32::{
 use super::compositor::{animation_on, tracks, GENIE_DURATION_SECONDS, GENIE_FRAMES};
 use super::genie::Bounds;
 
+#[derive(Clone)]
 struct Gpu {
     // Keep the rendering devices alive for the lifetime of their compositor.
     _d3d: ID3D11Device,
@@ -378,6 +379,66 @@ impl Gpu {
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
             Ok(Sample {gpu:self,target,_root:root,content:None,bridge:None,material:None})
+        }
+    }
+}
+
+// Live feedback owns a distinct temporary HWND and composition target.
+// This is still synthetic minimize feedback, not a captured app surface.
+pub(super) struct GpuGenie {
+    sample: Sample,
+}
+impl GpuGenie {
+    pub(super) fn commit(&self)->bool{
+        unsafe{self.sample.gpu.desktop.Commit().is_ok()}
+    }
+    pub(super) fn healthy(&self)->bool{
+        unsafe{self.sample.gpu._d3d.GetDeviceRemovedReason().is_ok()}
+    }
+}
+
+// Reuse the already active opt-in GPU device instead of creating a D3D
+// device for every minimize. Never enable GPU just because Genie is on.
+pub(super) fn genie_available()->bool{
+    live_eligible() && LIVE.with_borrow(|state|state.is_some())
+}
+pub(super) fn prepare_genie_feedback(
+    hwnd:windows_sys::Win32::Foundation::HWND, window:Bounds, slot:Bounds
+)->Option<GpuGenie>{
+    if !genie_available(){return None;}
+    let gpu=LIVE.with_borrow(|state|state.as_ref().map(|(sample,_)|sample.gpu.clone()))?;
+    gpu.attach_genie_feedback(HWND(hwnd),window,slot).ok().map(|sample|GpuGenie{sample})
+}
+impl Gpu {
+    fn attach_genie_feedback(self,hwnd:HWND,window:Bounds,slot:Bounds)->Result<Sample>{
+        let data=tracks(window,slot,false).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let header=self.band_surface(0x947454)?;
+        let content=self.band_surface(0xe8e1da)?;
+        let footer=self.band_surface(0xd0c4b8)?;
+        unsafe{
+            let root=self.desktop.CreateVisual()?;
+            let opacity:IDCompositionVisual3=root.cast()?;
+            opacity.SetOpacity2(0.8)?;
+            let animated=|values:&[f32],divisor:f32|{
+                let normalized:Vec<f32>=values.iter().map(|v|v/divisor).collect();
+                animation_on(&self.desktop,&normalized,GENIE_DURATION_SECONDS)
+                    .ok_or_else(||Error::from_hresult(E_FAIL))
+            };
+            for (i,band) in data.iter().enumerate(){
+                let visual=self.desktop.CreateVisual()?;
+                let scale=self.desktop.CreateScaleTransform()?;
+                visual.SetContent(if i<3{&header}else if i>=data.len()-2{&footer}else{&content})?;
+                scale.SetScaleX(&animated(&band.width,360.0)?)?;
+                scale.SetScaleY(&animated(&band.height,16.0)?)?;
+                visual.SetTransform(&scale)?;
+                visual.SetOffsetX(&animated(&band.x,1.0)?)?;
+                visual.SetOffsetY(&animated(&band.y,1.0)?)?;
+                root.AddVisual(&visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
+            }
+            let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
+            target.SetRoot(&root)?;
+            // Caller shows the temporary host before committing its timeline.
+            Ok(Sample{gpu:self,target,_root:root,content:None,bridge:None,material:None})
         }
     }
 }
