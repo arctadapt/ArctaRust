@@ -2688,7 +2688,7 @@ unsafe fn minimize(w:HWND){
     note_minimize(w);
     ShowWindow(w,SW_MINIMIZE);
     if IsIconic(w)!=0 {
-        if let Some(plan)=plan{genie_overlay::start(plan,genie_overlay::Direction::Minimize);}
+        if let Some(plan)=plan{genie_overlay::start_minimize(plan,w);}
     }
 }
 
