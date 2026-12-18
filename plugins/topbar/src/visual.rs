@@ -218,6 +218,45 @@ mod spring_tests {
     }
 }
 
+/// Bounded local reflection: zero slope at both the hotspot and cutoff.
+pub(super) fn cursor_glint(pointer:i32,center:i32,radius:i32)->f32{
+    if radius<=0{return 0.0;}
+    let t=(pointer.abs_diff(center) as f32/radius as f32).min(1.0);
+    (1.0-t*t).powi(2)
+}
+
+/// Approximate continuous corners with a cubic superellipse. Pixel-center
+/// coverage is evaluated only during cached diagnostic surface creation.
+pub(super) fn squircle_edge_distance(x:f32,y:f32,width:f32,height:f32,radius:f32)->f32{
+    let r=radius.clamp(0.0,width.min(height)*0.5);
+    let dx=(x-x.clamp(r,width-r)).abs();
+    let dy=(y-y.clamp(r,height-r)).abs();
+    r-(dx.powi(3)+dy.powi(3)).cbrt()
+}
+
+#[cfg(test)]
+mod glint_tests{
+    use super::*;
+    #[test]
+    fn reflection_is_local_symmetric_and_bounded(){
+        assert_eq!(cursor_glint(50,50,30),1.0);
+        assert_eq!(cursor_glint(20,50,30),0.0);
+        assert_eq!(cursor_glint(80,50,30),0.0);
+        assert_eq!(cursor_glint(40,50,30),cursor_glint(60,50,30));
+        for x in 50..80{assert!(cursor_glint(x,50,30)>=cursor_glint(x+1,50,30));}
+        assert_eq!(cursor_glint(0,0,0),0.0);
+    }
+    #[test]
+    fn squircle_keeps_straight_edges_and_symmetric_corners(){
+        let d=|x,y|squircle_edge_distance(x,y,160.0,60.0,20.0);
+        assert!(d(0.5,0.5)<-0.5);
+        assert!(d(80.0,30.0)>0.5);
+        assert!((d(80.0,0.5)-0.5).abs()<0.0001);
+        assert_eq!(d(8.0,8.0),d(152.0,52.0));
+        assert!(d(8.0,8.0)>0.0);
+    }
+}
+
 // The pointer is measured in actual slot widths, including layout gaps.
 // A compact polynomial gives zero slope at the center and outer edge.
 pub(super) fn dock_focus(pointer: i32, center: i32, pitch: i32) -> f32 {
