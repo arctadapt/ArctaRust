@@ -2726,10 +2726,10 @@ unsafe fn dock_restore_plan(w:HWND)->Option<genie_overlay::Plan>{
 }
 
 // Explicit Dock restore defers the real window only if the DWM thumbnail
-// animation was successfully armed. A second click restores immediately.
-// Alt+Tab, other native requests and unsupported apps retain native bring.
+// animation was successfully armed. Repeated clicks leave the pending
+// animation intact. Alt+Tab and unsupported apps retain native bring.
 unsafe fn bring_from_dock(w:HWND){
-    if genie_overlay::restoring(w){bring(w);return;}
+    if genie_overlay::restoring(w){return;}
     PENDING_NATIVE_MIN.set(None);
     genie_overlay::stop();
     if let Some(plan)=dock_restore_plan(w){
@@ -3775,7 +3775,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
-                bring(w);
+                bring_from_dock(w);
             }
             Some(A::Open) => open(&wide(&launch)),
             Some(A::Pin) => {
