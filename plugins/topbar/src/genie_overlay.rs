@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmUnregisterThumbnail,DwmUpdateThumbnailProperties,
 };
 
-const DURATION_MS:u64=480;
+const DURATION_MS:u64=super::compositor::GENIE_DURATION_MS;
 // Minimum elapsed time after submitting the terminal frame, independent of timer cadence.
 const FINAL_DWELL_MS:u64=32;
 const BANDS:usize=24;
@@ -44,9 +44,7 @@ pub(super) enum Direction{Minimize,Restore}
 impl Direction{
     fn progress(self,elapsed:u64)->f32{
         let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
-        // A small initial velocity, then a gentler deceleration into the slot.
-        let eased=0.35*visual::dock_ease(t)+0.65*super::ease(t);
-        match self{Self::Minimize=>eased,Self::Restore=>1.0-eased}
+        super::compositor::genie_progress(t,self==Self::Restore)
     }
     fn opacity(self,elapsed:u64)->u8{
         if self==Self::Restore {return 255;}
