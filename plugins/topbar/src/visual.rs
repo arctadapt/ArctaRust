@@ -191,3 +191,64 @@ mod spring_tests {
         assert!(s.settled(0.0));
     }
 }
+
+// The pointer is measured in actual slot widths, including layout gaps.
+// A compact polynomial gives zero slope at the center and outer edge.
+pub(super) fn dock_focus(pointer: i32, center: i32, pitch: i32) -> f32 {
+    if pitch <= 0 { return 0.0; }
+    let u = (pointer.abs_diff(center) as f32 / (2.35 * pitch as f32)).min(1.0);
+    (1.0 - u * u).powi(3)
+}
+
+pub(super) const LAUNCH_MS: u64 = 560;
+pub(super) fn launch_height(age: u64) -> f32 {
+    if age >= LAUNCH_MS { return 0.0; }
+    let (t, amplitude) = if age < 360 {
+        (age as f32 / 360.0, 1.0)
+    } else {
+        ((age - 360) as f32 / 200.0, 0.26)
+    };
+    amplitude * (4.0 * t * (1.0 - t)).powi(2)
+}
+
+// Faster opacity response than travel. The final offset is exactly zero.
+pub(super) fn panel_entry(age: f32, quick: bool) -> (f32, f32, bool) {
+    let travel = if quick { 240.0 } else { 190.0 };
+    let t = (age / travel).clamp(0.0, 1.0);
+    let alpha = if quick { 1.0 - (1.0 - (age / 155.0).clamp(0.0, 1.0)).powi(3) }
+        else { glass_panel_progress(age) };
+    (alpha, (1.0 - t).powi(3), t >= 1.0)
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    #[test]
+    fn focus_is_continuous_across_slot_boundary() {
+        assert_eq!(dock_focus(10,10,48),1.0);
+        assert_eq!(dock_focus(24,0,48),dock_focus(24,48,48));
+        for x in 0..120 {
+            assert!(dock_focus(x,0,48) >= dock_focus(x+1,0,48));
+            assert_eq!(dock_focus(x,0,48),dock_focus(-x,0,48));
+        }
+        assert_eq!(dock_focus(120,0,48),0.0);
+        assert_eq!(dock_focus(0,0,0),0.0);
+    }
+    #[test]
+    fn launch_lands_without_lingering() {
+        for t in [0,360,LAUNCH_MS,u64::MAX] { assert_eq!(launch_height(t),0.0); }
+        assert_eq!(launch_height(180),1.0);
+        assert!(launch_height(460)<0.3);
+        for t in 0..=LAUNCH_MS { assert!((0.0..=1.0).contains(&launch_height(t))); }
+    }
+    #[test]
+    fn panel_settles_after_becoming_opaque() {
+        for quick in [false,true] {
+            assert_eq!(panel_entry(0.0,quick),(0.0,1.0,false));
+            let (alpha,remaining,done)=panel_entry(160.0,quick);
+            assert_eq!(alpha,1.0);
+            assert!(remaining>0.0 && !done);
+            assert_eq!(panel_entry(250.0,quick),(1.0,0.0,true));
+        }
+    }
+}

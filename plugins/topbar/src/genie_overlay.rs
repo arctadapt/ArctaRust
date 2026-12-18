@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmUnregisterThumbnail,DwmUpdateThumbnailProperties,
 };
 
-const DURATION_MS:u64=420;
+const DURATION_MS:u64=480;
 const BANDS:usize=24;
 const KEY:u32=0x00ff00ff;
 
@@ -40,7 +40,9 @@ pub(super) fn plan(source:RECT,slot:RECT,width:i32,height:i32)->Option<Plan>{
 pub(super) enum Direction{Minimize,Restore}
 impl Direction{
     fn progress(self,elapsed:u64)->f32{
-        let eased=visual::dock_ease((elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0));
+        let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
+        // A small initial velocity, then a gentler deceleration into the slot.
+        let eased=0.35*visual::dock_ease(t)+0.65*super::ease(t);
         match self{Self::Minimize=>eased,Self::Restore=>1.0-eased}
     }
     // Native restored content stays visible. Fade the reverse proxy faster

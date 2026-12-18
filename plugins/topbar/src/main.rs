@@ -41,7 +41,7 @@ mod compositor;
 mod gpu_surface;
 mod refraction;
 mod menubar;
-use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_zoom, dock_base_size, Spring};
+use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, dock_base_size, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -328,6 +328,9 @@ thread_local! {
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
+    static DOCK_TICK: Cell<bool> = const { Cell::new(false) };
+    static DOCK_POINTER: Cell<Option<i32>> = const { Cell::new(None) };
+    static LAUNCH_PULSE: Cell<Option<(u64,u64)>> = const { Cell::new(None) };
     static DOCK_SPRINGS: RefCell<HashMap<i32, (Spring, u64, f32)>> = RefCell::new(HashMap::new());
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
@@ -427,10 +430,10 @@ unsafe fn fly_toggle() {
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
     let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).min(GetSystemMetrics(SM_CYSCREEN) - fh - sc(8)).max(sc(8))) } else { ((cx - fw / 2).min(scr - fw - sc(8)).max(sc(8)), pop_y(fh)) };
     TF_ANIM.set((now_ms(), x, y));
-    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
-    SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
-    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-    SetTimer(w, 1, 15, None);
+    let animated=animate_ui() && SetTimer(w,1,render_profile().frame_ms(),None)!=0;
+    SetLayeredWindowAttributes(w, 0, if animated {0} else {255}, LWA_ALPHA);
+    SetWindowPos(w, HWND_TOPMOST, x, y + if animated {tf_slide(0.0)}else{0}, fw, fh, SWP_SHOWWINDOW);
+    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
     SetForegroundWindow(w); // so that WM_ACTIVATE tells us when the user clicks elsewhere
 }
 
@@ -442,6 +445,7 @@ unsafe fn tf_slide(e: f32) -> i32 {
 
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).
 unsafe fn tf_progress(n: i32) -> f32 {
+    if !animate_ui(){return 1.0;}
     let age = now_ms().saturating_sub(TF_ANIM.get().0) as f32;
     if dock() {
         glass_panel_progress(age - 25.0 * n as f32)
@@ -2169,13 +2173,10 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
     ease(hover_progress(key, on))
 }
 
-unsafe fn dock_hover(key: i32, on: bool) -> f32 {
-    if !animate_ui() {return if on {1.0}else{0.0};}
-    let now = now_ms();
-    let target = if on { 1.0 } else { 0.0 };
+unsafe fn dock_hover(key: i32, target: f32, now: u64) -> f32 {
+    let on = target > 0.0;
     let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
-        // No allocation for untouched icons. Retire entries for removed buttons.
-        springs.retain(|_,(_,last,_)|now.saturating_sub(*last)<30_000);
+        // Only nearby icons need an active spring.
         if !on && !springs.contains_key(&key) {return (0.0,false);}
         let (spring, last, previous_target) = springs.entry(key).or_insert((Spring::default(), now, 0.0));
         let dt = now.saturating_sub(*last).min(250) as f32 / 1000.0;
@@ -2293,7 +2294,7 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
-            KillTimer(hwnd,4); // no paint animation for an invisible bar
+            DOCK_TICK.set(false);KillTimer(hwnd,4); // no paint animation for an invisible bar
             release_frame();
         }
     }
@@ -2437,7 +2438,7 @@ unsafe fn fs_update(hwnd: HWND) {
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
-            KillTimer(hwnd,4);
+            DOCK_TICK.set(false);KillTimer(hwnd,4);
             HV.with_borrow_mut(|v|v.clear());
             DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
             SEEN.with_borrow_mut(|v|v.clear());
@@ -3266,7 +3267,7 @@ unsafe fn paint(hwnd: HWND) {
     let h = cr.bottom;
     BUSY.set(false);
     if wdc.is_null() || cr.right<=0 || h<=0 {
-        KillTimer(hwnd,4);
+        DOCK_TICK.set(false);KillTimer(hwnd,4);
         EndPaint(hwnd,&ps);
         if wdc.is_null(){gpu_surface::disable_live(hwnd);}
         return;
@@ -3301,6 +3302,21 @@ unsafe fn paint(hwnd: HWND) {
 
     paint_lead(dc, &l, hot, f_glyph, cell);
 
+    // Keep input rectangles fixed even at maximum magnification.
+    let motion = dock() && animate_ui();
+    let now = now_ms();
+    let amount = if motion { render_profile().magnification() } else { 0.0 };
+    let pointer = DOCK_POINTER.get().filter(|&axis| {
+        let count = primary_n() as i32;
+        count > 1 && (hot >= 1 || hot == NONE) && axis >= l.btn_pos(1)
+            && axis < l.btn_pos(count-1) + l.bw
+    });
+    DOCK_SPRINGS.with_borrow_mut(|springs| {
+        springs.retain(|&key,(_,last,_)|motion && key>=0 && (key as usize)<PRIMARY_N.get()
+            && now.saturating_sub(*last)<30_000);
+    });
+    let launch = LAUNCH_PULSE.get().filter(|&(_,start)|motion && now.saturating_sub(start)<visual::LAUNCH_MS);
+    if launch.is_none() { LAUNCH_PULSE.set(None); }
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
@@ -3308,7 +3324,11 @@ unsafe fn paint(hwnd: HWND) {
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let th = if dock() { dock_hover(i as i32, hot == i as i32) } else { hv(i as i32, hot == i as i32) };
+            let th = if motion {
+                let target = if i==0 { (hot==0) as u8 as f32 }
+                    else { pointer.map_or(0.0, |axis|visual::dock_focus(axis,x+l.bw/2,l.bw+l.gap)) };
+                dock_hover(i as i32,target,now)
+            } else { hv(i as i32, hot == i as i32) };
             let (ta, tp) = (hv(2000 + i as i32, act), press_t(i as i32));
             if !dock() && (th > 0.01 || ta > 0.01 || tp > 0.0) {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
@@ -3354,22 +3374,26 @@ unsafe fn paint(hwnd: HWND) {
             // squeezes on click, grows in when new, lifts a pixel on hover
             // Smooth magnification is restricted to Dock; hit targets do not move.
             let (lift, zoom, room) = if dock() {
-                let distance = if hot >= 0 { (hot - i as i32).abs() } else { i32::MAX };
-                let amount=if animate_ui(){render_profile().magnification()}else{0.0};
-                if amount==0.0 {(0,0.0,sc(6))} else {
-                    let tn = dock_hover(4000 + i as i32, distance == 1);
-                    let tf = dock_hover(6000 + i as i32, distance == 2);
-                    (sc(4), dock_zoom(th, tn, tf)*amount, sc(6))
-                }
+                (if motion {sc(4)} else {0}, 0.28*th*amount, sc(6))
             } else {
                 (sc(1), 0.0, sc(12))
             };
             let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
             let base_size = if dock() && animate_ui() { dock_base_size(icon_px(), capacity) } else { icon_px().min(l.bw - sc(6)) };
-            let isz = (base_size as f32 * (1.0 + zoom) * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let jump = match (launch,b.pin) {
+                (Some((id,start)),Some(index)) if PINS.with_borrow(|pins|pins.get(index).is_some_and(|p|key_of(&p.lnk)==id)) => {
+                    BUSY.set(true);
+                    visual::launch_height(now.saturating_sub(start))*amount
+                }
+                _ => 0.0,
+            };
+            // Trade hover headroom for lift so a launch stays inside the bar.
+            let scale = 1.0 + zoom*(1.0-jump) - 0.06*jump;
+            let isz = (base_size as f32 * scale * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
             let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
-                let iy = (mid - isz / 2 - sc(2) - (lift as f32 * th) as i32).max(top);
+                let rise = lift as f32*th*(1.0-jump) + sc(9) as f32*jump;
+                let iy = (mid - isz / 2 - sc(2) - rise.round() as i32).max(top);
                 DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
             if dock() && !b.wins.is_empty() {
@@ -3378,7 +3402,8 @@ unsafe fn paint(hwnd: HWND) {
                 let cx=x+l.bw/2;
                 let py=bot-d;
                 let col=if act||att{pal().text}else{mix(pal().dim,pal().text,0.35)};
-                fill(dc,RECT{left:cx-d/2,top:py,right:cx-d/2+d,bottom:py+d},col,d);
+                let width=(d+(sc(8) as f32*ta).round() as i32).min(l.bw);
+                fill(dc,RECT{left:cx-width/2,top:py,right:cx-width/2+width,bottom:py+d},mix(col,pal().accent,0.55*ta),d);
             } else if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
@@ -3477,8 +3502,10 @@ unsafe fn paint(hwnd: HWND) {
         if visible {FRAME.set(Some(frame));}
     }
     if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
-        SetTimer(hwnd, 4, render_profile().frame_ms(), None); // next animation frame
+        let ticking=SetTimer(hwnd, 4, render_profile().frame_ms(), None)!=0;
+        DOCK_TICK.set(ticking && dock() && animate_ui());
     } else {
+        DOCK_TICK.set(false);
         KillTimer(hwnd, 4);
     }
     EndPaint(hwnd, &ps);
@@ -4270,6 +4297,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => lnk.iter().for_each(|l| {
                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
+                    if dock() && animate_ui() {
+                        LAUNCH_PULSE.set(Some((key_of(l),now_ms())));
+                    }
                     open(l)
                 }),
                 (Some(&w), false) => close_window(w), // right / middle click
@@ -4421,7 +4451,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
         WM_TIMER if wp == 4 => {
-            if FULLSCREEN.load(Relaxed)||IsWindowVisible(hwnd)==0 {KillTimer(hwnd,4);}else{InvalidateRect(hwnd,null(),0);}
+            if FULLSCREEN.load(Relaxed)||IsWindowVisible(hwnd)==0 {DOCK_TICK.set(false);KillTimer(hwnd,4);}else{InvalidateRect(hwnd,null(),0);}
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
@@ -4489,6 +4519,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
+                DOCK_POINTER.set(None);
                 if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
@@ -4497,6 +4528,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
+            let axis=if vert(){y}else{x};
+            let previous=DOCK_POINTER.replace(Some(axis));
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
                 if h != NONE {
@@ -4504,8 +4537,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
+            else if previous!=Some(axis) && !DOCK_TICK.get() && dock() && animate_ui() && (h>=1 || h==NONE) {
+                InvalidateRect(hwnd,null(),0);
+            }
         }
         WM_MOUSELEAVE => {
+            DOCK_POINTER.set(None);
             hide_tip(hwnd);
             HOT.set(-1);
             InvalidateRect(hwnd, null(), 0);
@@ -4552,6 +4589,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
+                DOCK_POINTER.set(Some(if vert(){(lp>>16) as i16 as i32}else{(lp&0xffff) as i16 as i32}));
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
