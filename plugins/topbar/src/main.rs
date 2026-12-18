@@ -2571,7 +2571,7 @@ unsafe fn bring_from_dock(w:HWND){
     bring(w);
     if was_iconic {
         if let Some(plan)=dock_transition_plan(w){
-            genie_overlay::start(plan,genie_overlay::Direction::Restore);
+            genie_overlay::start_restore(plan,w);
         }
     }
 }
