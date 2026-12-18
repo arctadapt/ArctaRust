@@ -3070,6 +3070,69 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
     h.finish() | 1 // never 0, the "empty" key
 }
 
+/// Cache construction only: interpolate a small palette grid into a native
+/// top-down BGRX bitmap. The foreground, input and saved opacity are untouched.
+const MAX_GLASS_PIXELS: usize = 1024 * 1024;
+
+fn glass_position(pos:usize, extent:usize, samples:usize)->(usize,usize,u32) {
+    if extent<=1 || samples<=1{return (0,0,0);}
+    let scaled=pos*(samples-1)*256/(extent-1);
+    let lo=scaled/256;
+    (lo,(lo+1).min(samples-1),(scaled%256) as u32)
+}
+
+fn glass_lerp(a:u32,b:u32,weight:u32)->u32 {
+    let channel=|shift:u32|{
+        let a=(a>>shift)&255;
+        let b=(b>>shift)&255;
+        (a*(256-weight)+b*weight+128)>>8
+    };
+    channel(0)|(channel(8)<<8)|(channel(16)<<16)
+}
+
+fn dock_material_pixels(width:usize,height:usize,bg:u32,profile:VisualProfile)->Option<Vec<u32>> {
+    if profile==VisualProfile::Performance || width==0 || height==0 || width>8192 || height>512{return None;}
+    let size=width.checked_mul(height)?;
+    if size>MAX_GLASS_PIXELS{return None;}
+    let cols=width.min(if profile==VisualProfile::Balanced{16}else{32});
+    let rows=height.min(profile.glass_bands() as usize);
+    let mut samples=[0u32;32*24];
+    let unit=|p:usize,n:usize|if n==1{0.5}else{p as f32/(n-1) as f32};
+    for y in 0..rows {
+        for x in 0..cols {
+            samples[y*cols+x]=winrust_common::visual_material::dock_glass(bg,unit(x,cols),unit(y,rows),profile.glass_detail());
+        }
+    }
+    let mut pixels=Vec::new();
+    pixels.try_reserve_exact(size).ok()?;
+    let mut row=[0u32;32];
+    for y in 0..height {
+        let (a,b,t)=glass_position(y,height,rows);
+        for x in 0..cols {
+            row[x]=glass_lerp(samples[a*cols+x],samples[b*cols+x],t);
+        }
+        for x in 0..width {
+            let (a,b,t)=glass_position(x,width,cols);
+            let color=glass_lerp(row[a],row[b],t);
+            // COLORREF 0x00BBGGRR -> BI_RGB 0x00RRGGBB (little-endian B,G,R,0).
+            pixels.push(color.swap_bytes()>>8);
+        }
+    }
+    Some(pixels)
+}
+
+unsafe fn draw_smooth_dock_material(dc:HDC,width:i32,height:i32,bg:u32,profile:VisualProfile)->bool {
+    if width<=0 || height<=0{return false;}
+    let Some(pixels)=dock_material_pixels(width as usize,height as usize,bg,profile)else{return false;};
+    let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{
+        biSize:size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth:width,biHeight:-height,biPlanes:1,biBitCount:32,
+        biCompression:BI_RGB,..zeroed()
+    },bmiColors:[zeroed()]};
+    // A partial or failed upload is replaced by the entire legacy grid.
+    SetDIBitsToDevice(dc,0,0,width as u32,height as u32,0,0,0,height as u32,pixels.as_ptr().cast(),&info,DIB_RGB_COLORS)==height
+}
+
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
@@ -3107,20 +3170,22 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let profile=visual_profile();
     let lit = mix(p.bg, p.text, 0.045);
     if dock() && !vert() {
-        // Bounded spatial material grid; generated only on a background
-        // cache miss. Performance stays flat, with no extra frame timer.
-        let rows=profile.glass_bands().min(h).max(1);
-        let cols=match profile{VisualProfile::Performance=>1,VisualProfile::Balanced=>16,VisualProfile::Aesthetic=>32}.min(cr.right).max(1);
-        for i in 0..rows{
-            let top=i*h/rows;
-            let bottom=(i+1)*h/rows;
-            let y=(i as f32+0.5)/rows as f32;
-            for j in 0..cols{
-                let left=j*cr.right/cols;
-                let right=(j+1)*cr.right/cols;
-                let x=(j as f32+0.5)/cols as f32;
-                let color=winrust_common::visual_material::dock_glass(p.bg,x,y,profile.glass_detail());
-                fill(dc,RECT{left,top,right,bottom},color,0);
+        // Smooth, bounded raster on cache misses only. Performance stays
+        // flat and allocation/API failures retain the original grid.
+        if !draw_smooth_dock_material(dc,cr.right,h,p.bg,profile) {
+            let rows=profile.glass_bands().min(h).max(1);
+            let cols=match profile{VisualProfile::Performance=>1,VisualProfile::Balanced=>16,VisualProfile::Aesthetic=>32}.min(cr.right).max(1);
+            for i in 0..rows{
+                let top=i*h/rows;
+                let bottom=(i+1)*h/rows;
+                let y=(i as f32+0.5)/rows as f32;
+                for j in 0..cols{
+                    let left=j*cr.right/cols;
+                    let right=(j+1)*cr.right/cols;
+                    let x=(j as f32+0.5)/cols as f32;
+                    let color=winrust_common::visual_material::dock_glass(p.bg,x,y,profile.glass_detail());
+                    fill(dc,RECT{left,top,right,bottom},color,0);
+                }
             }
         }
     } else if vert() {
@@ -5026,6 +5091,48 @@ mod profile_tests {
 #[cfg(test)]
 mod frame_buffer_tests {
     use super::*;
+    #[test]
+    fn dock_raster_bounds_and_channels(){
+        assert!(dock_material_pixels(128,48,0x202020,VisualProfile::Performance).is_none());
+        for (w,h) in [(0,1),(1,0),(8193,1),(1,513),(8192,512)] {
+            assert!(dock_material_pixels(w,h,0,VisualProfile::Aesthetic).is_none());
+        }
+        for profile in [VisualProfile::Balanced,VisualProfile::Aesthetic] {
+            let color=winrust_common::visual_material::dock_glass(0x123456,0.5,0.5,profile.glass_detail());
+            assert_eq!(dock_material_pixels(1,1,0x123456,profile),Some(vec![color.swap_bytes()>>8]));
+            let pixels=dock_material_pixels(257,49,0x202020,profile).unwrap();
+            assert_eq!(pixels.len(),257*49);
+            assert!(pixels.iter().all(|&p|p<=0xffffff));
+            assert!(pixels[0]>pixels[48*257]);
+            for row in pixels.chunks_exact(257) {
+                for pair in row.windows(2) {
+                    for shift in [0,8,16] {
+                        let a=((pair[0]>>shift)&255) as i32;
+                        let b=((pair[1]>>shift)&255) as i32;
+                        assert!((a-b).abs()<=2,"unexpected material discontinuity");
+                    }
+                }
+            }
+        }
+        assert_eq!(glass_position(0,9,3),(0,1,0));
+        assert_eq!(glass_position(8,9,3),(2,2,0));
+        assert_eq!(glass_lerp(0x00112233,0x00445566,0),0x00112233);
+        assert_eq!(glass_lerp(0x00112233,0x00445566,256),0x00445566);
+    }
+    #[test]
+    fn native_smooth_material_upload_matches_top_down_pixels(){
+        unsafe {
+            let w=17;
+            let h=9;
+            let mut frame=FrameBuffer::new(null_mut(),w,h,true).expect("private DIB");
+            assert!(draw_smooth_dock_material(frame.dc,w,h,0x123456,VisualProfile::Aesthetic));
+            let expected=dock_material_pixels(w as usize,h as usize,0x123456,VisualProfile::Aesthetic).unwrap();
+            let actual=frame.bgrx().expect("direct pixels");
+            for (value,bytes) in expected.iter().zip(actual.chunks_exact(4)) {
+                assert_eq!(&value.to_le_bytes()[..3],&bytes[..3]);
+            }
+        }
+    }
     #[test]
     fn frame_allocation_is_bounded() {
         assert!(frame_size_ok(3840,100));
