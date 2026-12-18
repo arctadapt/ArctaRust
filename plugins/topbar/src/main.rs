@@ -3366,6 +3366,28 @@ unsafe fn paint(hwnd: HWND) {
     if !background_copied {
         fill(dc,cr,pal().bg,0);
     }
+    // A narrow, local specular glint above the cached material. No new
+    // surface or timer: existing pointer invalidation drives the effect.
+    if background_copied && dock() && !vert() && animate_ui()
+        && render_profile()==VisualProfile::Aesthetic && h>4 && cr.right>4 {
+        if let Some(axis)=DOCK_POINTER.get().filter(|&x|x>=0 && x<cr.right) {
+            let radius=sc(64).max(1);
+            let left=axis.saturating_sub(radius).max(0);
+            let right=axis.saturating_add(radius).min(cr.right);
+            let step=((right-left+15)/16).max(1);
+            let mut x=left;
+            while x<right {
+                let end=(x+step).min(right);
+                let center=x+(end-x)/2;
+                let strength=visual::cursor_glint(axis,center,radius);
+                let t=center as f32/(cr.right-1) as f32;
+                let base=winrust_common::visual_material::dock_glass_rim(pal().bg,t,true,1.0);
+                let lit=mix(base,rgb(255,255,255),strength*0.22);
+                fill(dc,RECT{left:x,top:1,right:end,bottom:2},lit,0);
+                x=end;
+            }
+        }
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -4625,7 +4647,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
-            else if previous!=Some(axis) && !DOCK_TICK.get() && dock() && animate_ui() && (h>=1 || h==NONE) {
+            else if previous!=Some(axis) && !DOCK_TICK.get() && dock() && animate_ui()
+                && (h>=1 || h==NONE || (!vert() && render_profile()==VisualProfile::Aesthetic)) {
                 InvalidateRect(hwnd,null(),0);
             }
         }
