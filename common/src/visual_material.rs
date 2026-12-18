@@ -93,10 +93,26 @@ pub fn dock_glass(bg:u32,x:f32,y:f32,detail:f32)->u32{
     let neutral=if is_dark{0x3b3733}else{0xf1efed};
     let body=blend(bg,neutral,0.22*q);
     // Broad asymmetric reflections with softer depth at the lower edge.
-    let upper=(1.0-y).powi(3)*(0.10+0.16*(1.0-x).powi(2));
-    let lower=y.powi(4)*(0.045+0.09*x.powi(2));
-    let edge=(2.0*(x-0.5).abs()).powi(5)*0.055;
-    blend(blend(body,0xffffff,(upper+edge)*q),0,lower*q)
+    let upper=(1.0-y).powi(3)*(0.085+0.19*(1.0-x).powi(2));
+    let lower=y.powi(3)*(0.07+0.05*(1.0-x));
+    let side=(2.0*(x-0.5).abs()).powi(6)*0.045;
+    // A restrained opposing reflection at the lower-right, with a
+    // darker central lower lip to give the material apparent depth.
+    let reflected=y.powi(6)*x.powi(4)*0.10;
+    let shaded=blend(body,0,lower*q);
+    blend(shaded,0xffffff,(upper+side+reflected)*q)
+}
+
+/// Edge lighting shared by cached Dock and GPU diagnostics. Use the body
+/// as the base so highlights retain the active palette and profile.
+pub fn dock_glass_rim(bg:u32,x:f32,upper:bool,detail:f32)->u32{
+    let x=if x.is_finite(){x.clamp(0.0,1.0)}else{0.5};
+    let q=if detail.is_finite(){detail.clamp(0.0,1.0)}else{0.0};
+    let y=if upper{0.0}else{1.0};
+    let base=dock_glass(bg,x,y,q);
+    let reflection=if upper{(1.0-x).powi(3)}else{x.powi(3)};
+    let ambient=if dark(bg){0.10}else{0.16};
+    blend(base,0xffffff,(ambient+0.24*reflection)*q)
 }
 
 /// A soft inner reflection derived from the material, no extra texture.
@@ -176,6 +192,23 @@ mod tests {
         assert!(dock_glass(bg,0.0,0.0,1.0)>dock_glass(bg,1.0,0.0,1.0));
         assert!(dock_glass(bg,0.0,0.0,1.0)>dock_glass(bg,0.0,1.0,1.0));
         assert_ne!(dock_glass(bg,0.5,0.5,0.65),dock_glass(bg,0.5,0.5,1.0));
+    }
+    #[test]
+    fn dock_rim_respects_profiles_and_opposing_light(){
+        let bg=0x202020;
+        assert_eq!(dock_glass_rim(bg,0.0,true,0.0),bg);
+        assert_eq!(dock_glass_rim(bg,f32::NAN,false,f32::NAN),bg);
+        assert!(dock_glass_rim(bg,0.0,true,1.0)>dock_glass_rim(bg,1.0,true,1.0));
+        assert!(dock_glass_rim(bg,1.0,false,1.0)>dock_glass_rim(bg,0.0,false,1.0));
+        for bg in [0,0x123456,0xeeeeee,0xffffff]{
+            for detail in [0.0,0.65,1.0]{
+                for i in 0..=32{
+                    for upper in [false,true]{
+                        assert!(dock_glass_rim(bg,i as f32/32.0,upper,detail)<=0xffffff);
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn rim_and_sidebar_have_visible_separation() {
