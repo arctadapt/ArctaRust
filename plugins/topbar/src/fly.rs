@@ -1499,8 +1499,19 @@ fn toggle_at(k: Kind, anchor: Option<RECT>) {
 
 // ---------- actions ----------
 
+fn slider_bounds(left:i32,right:i32,padding:i32)->(i32,i32){
+    let pad=padding.max(0).min((right.saturating_sub(left).max(1)-1)/2);
+    let l=left.saturating_add(pad);
+    (l,right.saturating_sub(pad).max(l.saturating_add(1)))
+}
+
+fn slider_fraction(x:i32,left:i32,right:i32)->f32{
+    ((x.saturating_sub(left)) as f32/right.saturating_sub(left).max(1) as f32).clamp(0.0,1.0)
+}
+
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
-    let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
+    let (left,right)=slider_bounds(rect.left,rect.right,sc(10));
+    let f=slider_fraction(x,left,right);
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
     } else {
@@ -1797,10 +1808,11 @@ unsafe fn panel_fonts(hw:HWND)->(u64,FlyFonts){
 
 /// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
+    let (l,rr)=slider_bounds(rc.left,rc.right,sc(10));
+    let (m,th)=((rc.top+rc.bottom)/2,sc(if dock(){5}else{3}).max(1));
     fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
-    let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
-    fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
+    let x=l+((rr-l) as f32*frac.clamp(0.0,1.0)).round() as i32;
+    if x>l{fill(dc,RECT{left:l,top:m-th,right:x,bottom:m+th},pal().accent,(2*th).min(x-l));}
     let kr = sc(10);
     fill(dc, RECT { left: x - kr - 1, top: m - kr, right: x + kr + 1, bottom: m + kr + sc(2) }, mix(card(), 0, 0.22), 2 * kr + 2);
     fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
@@ -1941,10 +1953,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(dc, "\u{E76C}", mr, pal().dim, DT_CENTER);
                 }
                 SelectObject(dc, f_label);
-                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 102, tt + 62), pal().text, DT_LEFT);
+                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 98, tt + 62), pal().text, DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
                 if !sub.is_empty() {
                     SelectObject(dc, f_small);
-                    text(dc, sub, r(tl + 12, tt + 61, tl + 100, tt + 75), pal().dim, DT_LEFT);
+                    text(dc, sub, r(tl + 12, tt + 61, tl + 98, tt + 75), pal().dim, DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
                 }
             }
             // sliders sit together on one card
@@ -2921,5 +2933,22 @@ mod loose_search_tests {
         state.reset(String::new());
         assert!(state.results.is_empty());
         assert!(!state.publish(new,vec![("Late".into(),vec![2])]));
+    }
+}
+
+#[cfg(test)]
+mod control_slider_tests {
+    use super::*;
+    #[test]
+    fn slider_endpoints_match_rendered_track(){
+        let (l,r)=slider_bounds(64,336,10);
+        assert_eq!((l,r),(74,326));
+        assert_eq!(slider_fraction(l,l,r),0.0);
+        assert_eq!(slider_fraction(r,l,r),1.0);
+        assert_eq!(slider_fraction(200,l,r),0.5);
+        assert_eq!(slider_fraction(0,l,r),0.0);
+        assert_eq!(slider_fraction(400,l,r),1.0);
+        let (l,r)=slider_bounds(0,1,10);
+        assert_eq!((l,r),(0,1));
     }
 }
