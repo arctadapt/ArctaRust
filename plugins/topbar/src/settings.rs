@@ -273,6 +273,9 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             // Read-only status, after all interactive rows, never changes click indices.
             v.push(head("Renderer and accessibility"));
             v.push(head(gpu_surface::live_status(BAR.load(Relaxed) as HWND)));
+            if let Some(lines)=gpu_surface::live_metrics(BAR.load(Relaxed) as HWND){
+                for line in lines{v.push(head(&line));}
+            }
             v.push(head(if animate_ui(){"Motion: enabled"}else{"Motion: reduced"}));
             // Append status text so dynamic warnings do not shift any existing click targets.
             if st::style_unsaved() {
