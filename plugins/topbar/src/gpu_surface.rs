@@ -521,8 +521,16 @@ fn glass_layer_pixels(width:u32,height:u32,bg:u32)->Option<Vec<u8>>{
         let y=(i/width as usize) as f32+0.5;
         let dx=x-x.clamp(radius,width as f32-radius);
         let dy=y-y.clamp(radius,height as f32-radius);
-        let coverage=(radius+0.5-(dx*dx+dy*dy).sqrt()).clamp(0.0,1.0);
+        let edge_distance=radius-(dx*dx+dy*dy).sqrt();
+        let coverage=(edge_distance+0.5).clamp(0.0,1.0);
         let a=(coverage*255.0).round() as u8;
+        // The diagnostic layer uses the same material rim as the live Dock,
+        // while keeping its one-pixel premultiplied coverage ramp.
+        let packed=if a>0 && edge_distance<2.0{
+            let rim=winrust_common::visual_material::dock_glass_rim(
+                bg,x/width as f32,y<height as f32*0.5,1.0);
+            super::mix(packed.swap_bytes()>>8,rim,(2.0-edge_distance).clamp(0.0,1.0)).swap_bytes()>>8
+        }else{packed};
         let [b,g,r,_]=packed.to_le_bytes();
         let pm=|c:u8|((c as u16*a as u16+127)/255) as u8;
         pixels.extend_from_slice(&[pm(b),pm(g),pm(r),a]);
