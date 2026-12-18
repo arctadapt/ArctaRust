@@ -10,7 +10,7 @@ use windows::Win32::{
         Direct3D::D3D_DRIVER_TYPE_HARDWARE,
         Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION},
         Direct2D::{D2D1CreateDevice, ID2D1Device, ID2D1DeviceContext, D2D1_ROUNDED_RECT, Common::{D2D1_COLOR_F,D2D_RECT_F}},
-        DirectComposition::{DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2},
+        DirectComposition::{DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2, IDCompositionVisual3},
         Dxgi::{IDXGIAdapter, IDXGIDevice, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED}},
     },
 };
@@ -71,20 +71,7 @@ impl Gpu {
                 let tint = dc.CreateSolidColorBrush(&color(material,0.94),None)?;
                 dc.FillRoundedRectangle(&make_rect(1.0,radius-1.0),&tint);
                 if dock_preview {
-                    // Synthetic app tiles: no screenshots, app enumeration or external assets.
-                    let palette = [0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade];
-                    for (i, tile) in preview_tiles(width,height).into_iter().enumerate() {
-                        let [x,y,w,h] = tile;
-                        let x = x+offset.x as f32;
-                        let y = y+offset.y as f32;
-                        let rect = D2D_RECT_F { left:x,top:y,right:x+w,bottom:y+h };
-                        let brush=dc.CreateSolidColorBrush(&color(palette[i],0.98),None)?;
-                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT {rect,radiusX:9.0,radiusY:9.0},&brush);
-                        let shine=dc.CreateSolidColorBrush(&color(0xffffff,0.32),None)?;
-                        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
-                            rect:D2D_RECT_F {left:x+8.0,top:y+6.0,right:x+w-8.0,bottom:y+12.0},
-                            radiusX:3.0,radiusY:3.0},&shine);
-                    }
+                    draw_preview_tiles(&dc,offset,width,height)?;
                 }
                 Ok(())
             })();
@@ -102,9 +89,44 @@ impl Gpu {
     }
 
     fn attach_card(self, hwnd: HWND, dock_preview: bool) -> Result<Sample> {
-        let (width,height) = if dock_preview { (432,72) } else { (240,64) };
-        let surface = self.card(width,height,0x302820,dock_preview)?;
+        if dock_preview{return self.attach_composited_card(hwnd);}
+        let surface=self.card(240,64,0x302820,false)?;
         self.attach_surface(hwnd,surface,true)
+    }
+
+    /// Isolated native glass compositor. Only the material visual changes
+    /// opacity; opaque app tiles are drawn once and kept in their own visual.
+    /// The same sampled material used by the live GDI Dock is reused here.
+    fn attach_composited_card(self,hwnd:HWND)->Result<Sample>{
+        let (width,height)=(432,88);
+        let pixels=glass_layer_pixels(width,height,0x302820).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        let material_surface=unsafe{self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
+        self.write_region_mode(&material_surface,width,height,None,&pixels,true)?;
+        let icon_surface=unsafe{self.desktop.CreateSurface(width,height,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_ALPHA_MODE_PREMULTIPLIED)?};
+        unsafe{
+            let mut offset=POINT::default();
+            let dc:ID2D1DeviceContext=icon_surface.BeginDraw(None,&mut offset)?;
+            let drawn=(||->Result<()>{
+                dc.SetDpi(96.0,96.0);
+                dc.Clear(Some(&color(0,0.0)));
+                draw_preview_tiles(&dc,offset,width,height)
+            })();
+            let ended=icon_surface.EndDraw();
+            drawn?;ended?;
+            let root=self.desktop.CreateVisual()?;
+            let material=self.desktop.CreateVisual()?;
+            let icons=self.desktop.CreateVisual()?;
+            material.SetContent(&material_surface)?;
+            icons.SetContent(&icon_surface)?;
+            let opacity:IDCompositionVisual3=material.cast()?;
+            opacity.SetOpacity2(glass_opacity(2).unwrap_or(0.82))?;
+            root.AddVisual(&material,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
+            root.AddVisual(&icons,true,&material)?;
+            let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
+            target.SetRoot(&root)?;
+            self.desktop.Commit()?;
+            Ok(Sample{gpu:self,target,_root:root,content:Some(icons),bridge:None,material:Some(opacity)})
+        }
     }
 
     fn attach_surface(self,hwnd:HWND,surface:IDCompositionSurface,animated:bool)->Result<Sample> {
@@ -120,7 +142,7 @@ impl Gpu {
             let target = self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample { gpu:self, target, _root:root,content:Some(visual),bridge:None })
+            Ok(Sample { gpu:self, target, _root:root,content:Some(visual),bridge:None,material:None })
         }
     }
 
@@ -206,10 +228,16 @@ impl Gpu {
     // Initialize the full surface, then update only the affected rectangle.
     // Do not retain BeginDraw's device context after EndDraw.
     fn write_region(&self,surface:&IDCompositionSurface,width:u32,height:u32,region:Option<PixelRect>,pixels:&[u8])->Result<()> {
+        self.write_region_mode(surface,width,height,region,pixels,false)
+    }
+    // Keep the existing BGRX upload contract. Only private, explicitly
+    // premultiplied material pixels can use the alpha-aware path.
+    fn write_region_mode(&self,surface:&IDCompositionSurface,width:u32,height:u32,region:Option<PixelRect>,pixels:&[u8],premultiplied:bool)->Result<()> {
         use windows::Win32::Graphics::Direct2D::{
             ID2D1RenderTarget,D2D1_BITMAP_PROPERTIES,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE},
+            Common::{D2D_SIZE_U,D2D1_PIXEL_FORMAT,D2D1_ALPHA_MODE_IGNORE,D2D1_ALPHA_MODE_PREMULTIPLIED},
         };
+        if premultiplied && region.is_some(){return Err(Error::from_hresult(E_INVALIDARG));}
         let bounds=region.unwrap_or(PixelRect{left:0,top:0,right:width,bottom:height});
         if !bounds.inside(width,height){return Err(Error::from_hresult(E_INVALIDARG));}
         let (width,height)=(bounds.right-bounds.left,bounds.bottom-bounds.top);
@@ -223,11 +251,15 @@ impl Gpu {
                 let rt:&ID2D1RenderTarget=&dc;
                 rt.SetDpi(96.0,96.0);
                 let props=D2D1_BITMAP_PROPERTIES {
-                    pixelFormat:D2D1_PIXEL_FORMAT {format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:D2D1_ALPHA_MODE_IGNORE},
+                    pixelFormat:D2D1_PIXEL_FORMAT {format:DXGI_FORMAT_B8G8R8A8_UNORM,alphaMode:if premultiplied{D2D1_ALPHA_MODE_PREMULTIPLIED}else{D2D1_ALPHA_MODE_IGNORE}},
                     dpiX:96.0,dpiY:96.0,
                 };
                 let image=rt.CreateBitmap(D2D_SIZE_U {width,height},Some(pixels.as_ptr().cast()),pitch,&props)?;
                 let dest=D2D_RECT_F {left:offset.x as f32,top:offset.y as f32,right:offset.x as f32+width as f32,bottom:offset.y as f32+height as f32};
+                // A new premultiplied surface must have defined transparent
+                // pixels before source-over drawing. Opaque damage writes do
+                // not clear the update region or touch unrelated content.
+                if premultiplied{rt.Clear(Some(&color(0,0.0)));}
                 rt.DrawBitmap(&image,Some(&dest),1.0,D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,None);
                 Ok(())
             })();
@@ -317,7 +349,7 @@ impl Gpu {
             let target=self.desktop.CreateTargetForHwnd(hwnd,true)?;
             target.SetRoot(&root)?;
             self.desktop.Commit()?;
-            Ok(Sample {gpu:self,target,_root:root,content:None,bridge:None})
+            Ok(Sample {gpu:self,target,_root:root,content:None,bridge:None,material:None})
         }
     }
 }
@@ -381,6 +413,53 @@ fn preview_tiles(width: u32, height: u32) -> Vec<[f32;4]> {
     (0..6).map(|i| [left+i as f32*(size+gap),(height as f32-size)*0.5,size,size]).collect()
 }
 
+/// Native GPU visual opacity presets independent from pixel uploads.
+fn glass_opacity(key:usize)->Option<f32>{
+    match key{1=>Some(0.55),2=>Some(0.82),3=>Some(1.0),_=>None}
+}
+
+/// Convert the cached BGRX material to premultiplied BGRA. Rounded corners
+/// use a one-pixel coverage ramp; the visual opacity is applied separately.
+fn glass_layer_pixels(width:u32,height:u32,bg:u32)->Option<Vec<u8>>{
+    let (_,len)=frame_layout(width,height)?;
+    let source=super::dock_material_pixels(width as usize,height as usize,bg,super::VisualProfile::Aesthetic)?;
+    let mut pixels=Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    let radius=(width.min(height) as f32*0.5).min(19.0);
+    for (i,packed) in source.into_iter().enumerate(){
+        let x=(i%width as usize) as f32+0.5;
+        let y=(i/width as usize) as f32+0.5;
+        let dx=x-x.clamp(radius,width as f32-radius);
+        let dy=y-y.clamp(radius,height as f32-radius);
+        let coverage=(radius+0.5-(dx*dx+dy*dy).sqrt()).clamp(0.0,1.0);
+        let a=(coverage*255.0).round() as u8;
+        let [b,g,r,_]=packed.to_le_bytes();
+        let pm=|c:u8|((c as u16*a as u16+127)/255) as u8;
+        pixels.extend_from_slice(&[pm(b),pm(g),pm(r),a]);
+    }
+    Some(pixels)
+}
+
+fn draw_preview_tiles(dc:&ID2D1DeviceContext,offset:POINT,width:u32,height:u32)->Result<()>{
+    let palette=[0xf2a263,0xdcc5aa,0x9acb57,0xce8ba1,0xe1c5f2,0x89aade];
+    unsafe{
+        for (i,tile) in preview_tiles(width,height).into_iter().enumerate(){
+            let [x,y,w,h]=tile;
+            let x=x+offset.x as f32;
+            let y=y+offset.y as f32;
+            let rect=D2D_RECT_F{left:x,top:y,right:x+w,bottom:y+h};
+            let brush=dc.CreateSolidColorBrush(&color(palette[i],1.0),None)?;
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT{rect,radiusX:9.0,radiusY:9.0},&brush);
+            let shine=dc.CreateSolidColorBrush(&color(0xffffff,0.32),None)?;
+            dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT{
+                rect:D2D_RECT_F{left:x+8.0,top:y+6.0,right:x+w-8.0,bottom:y+12.0},
+                radiusX:3.0,radiusY:3.0,
+            },&shine);
+        }
+    }
+    Ok(())
+}
+
 /// Preview is explicitly requested, before any shell initialization.
 /// It owns only a temporary window and never hides Explorer or reserves work area.
 pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bool) {
@@ -400,7 +479,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
     let wide=|s:&str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
         let class=wide("ArctaRustGpuPreview");
-        let title=wide(if refraction {"ArctaRust Displacement Map preview"} else if genie.is_some() {"ArctaRust GPU Genie preview"} else if overlay {"ArctaRust GPU overlay preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU Dock preview"});
+        let title=wide(if refraction {"ArctaRust Displacement Map preview"} else if genie.is_some() {"ArctaRust GPU Genie preview"} else if overlay {"ArctaRust GPU overlay preview"} else if bridge {"ArctaRust GDI-GPU bridge preview"} else {"ArctaRust GPU glass preview | 1 / 2 / 3 opacity"});
         let hi=GetModuleHandleW(null());
         let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:hi,
             hCursor:LoadCursorW(null_mut(),IDC_ARROW),lpszClassName:class.as_ptr(),..std::mem::zeroed()};
@@ -417,7 +496,7 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
         // No WARP retry; the active shell's GDI backend is untouched.
         match Gpu::try_new().and_then(|gpu| match genie {None if refraction=>gpu.attach_refraction(HWND(h)),Some(reverse)=>gpu.attach_genie(HWND(h),reverse),None if bridge=>gpu.attach_bridge(HWND(h),overlay),None=>gpu.attach_card(HWND(h),true)}) {
             Ok(mut sample) => {
-                if SetTimer(h,1,12000,None)!=0 {
+                if SetTimer(h,1,if sample.material.is_some(){30000}else{12000},None)!=0 {
                     ShowWindow(h,SW_SHOWNORMAL);
                     let health_timer=SetTimer(h,2,1000,None);
                     let mut msg:MSG=std::mem::zeroed();
@@ -434,6 +513,12 @@ pub(super) fn preview(genie: Option<bool>,bridge:bool,overlay:bool,refraction:bo
                                 }
                             }
                             continue;
+                        }
+                        if msg.hwnd==h && msg.message==WM_KEYDOWN && sample.material.is_some(){
+                            if let Some(opacity)=msg.wParam.checked_sub(0x30).and_then(glass_opacity){
+                                if let Err(err)=sample.set_material_opacity(opacity){lost=Some(err);break;}
+                                continue;
+                            }
                         }
                         if bridge && genie.is_none() && msg.hwnd==h && msg.message==WM_MOUSEMOVE {
                             let x=(msg.lParam & 0xffff) as i16 as i32;
@@ -1394,8 +1479,15 @@ struct Sample {
     _root: IDCompositionVisual2,
     content:Option<IDCompositionVisual2>,
     bridge:Option<Bridge>,
+    material:Option<IDCompositionVisual3>,
 }
 impl Sample {
+    fn set_material_opacity(&self,opacity:f32)->Result<()>{
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity){return Err(Error::from_hresult(E_INVALIDARG));}
+        let material=self.material.as_ref().ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+        unsafe{material.SetOpacity2(opacity)?;self.gpu.desktop.Commit()?;}
+        Ok(())
+    }
     fn update_bridge_at(&mut self,x:i32,y:i32)->Result<()> {
         let Some(b)=self.bridge.as_mut()else{return Ok(())};
         let hover=bridge_hit(&b.tiles,x,y);
@@ -1431,6 +1523,22 @@ impl Drop for Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glass_layers_have_premultiplied_corners_and_opaque_centers(){
+        let (w,h)=(432,88);
+        let pixels=glass_layer_pixels(w,h,0x302820).unwrap();
+        assert_eq!(pixels.len(),w as usize*h as usize*4);
+        assert_eq!(&pixels[..4],&[0,0,0,0]);
+        assert_eq!(pixels[(h as usize/2*w as usize+w as usize/2)*4+3],255);
+        assert!(pixels.chunks_exact(4).all(|p|p[..3].iter().all(|&c|c<=p[3])));
+        assert!(pixels.chunks_exact(4).any(|p|p[3]>0 && p[3]<255));
+        assert!(glass_layer_pixels(0,88,0).is_none());
+        assert!(glass_layer_pixels(u32::MAX,88,0).is_none());
+        assert_eq!(glass_opacity(1),Some(0.55));
+        assert_eq!(glass_opacity(2),Some(0.82));
+        assert_eq!(glass_opacity(3),Some(1.0));
+        assert_eq!(glass_opacity(4),None);
+    }
     #[test]
     fn live_policy_keeps_transparent_vertical_and_performance_on_gdi(){
         assert!(live_policy(true,false,100,false));
@@ -1580,6 +1688,27 @@ mod tests {
         drop(window);
     }
 
+    #[test]
+    #[ignore = "requires a hardware GPU and interactive Windows compositor"]
+    fn native_glass_compositor_opacity_smoke(){
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use std::ptr::{null,null_mut};
+        struct TestWindow(windows_sys::Win32::Foundation::HWND);
+        impl Drop for TestWindow {fn drop(&mut self){unsafe{DestroyWindow(self.0);}}}
+        let class:Vec<u16>="STATIC".encode_utf16().chain([0]).collect();
+        let h=unsafe{CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_TOOLWINDOW,class.as_ptr(),null(),
+            WS_POPUP,0,0,432,88,null_mut(),null_mut(),null_mut(),null())};
+        assert!(!h.is_null());
+        let window=TestWindow(h);
+        let sample=Gpu::try_new().expect("hardware GPU").attach_composited_card(HWND(window.0)).expect("glass layers");
+        let before=sample.content.as_ref().unwrap().as_raw();
+        for key in 1..=3{
+            sample.set_material_opacity(glass_opacity(key).unwrap()).expect("opacity commit");
+            assert_eq!(before,sample.content.as_ref().unwrap().as_raw());
+        }
+        assert!(sample.set_material_opacity(f32::NAN).is_err());
+        unsafe{sample.gpu.desktop.WaitForCommitCompletion().expect("composition commit");}
+    }
     #[test]
     #[ignore = "requires a hardware GPU and interactive Windows compositor"]
     fn native_displacement_surface_smoke(){
