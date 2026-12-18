@@ -2554,8 +2554,91 @@ unsafe fn dock_transition_plan(w:HWND)->Option<genie_overlay::Plan>{
     genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
 }
 
+// Reuse existing WinEvent notifications for minimize actions initiated by
+// the native title bar or app. Only one recent foreground geometry is kept;
+// no window content, extra hooks, or changes to the native minimize state.
+#[derive(Clone,Copy)]
+struct NativeMinFeedback{
+    hwnd:HWND,
+    pid:u32,
+    plan:genie_overlay::Plan,
+    at:u64,
+}
+thread_local!{
+    static LAST_MIN_GEOMETRY:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
+    static PENDING_NATIVE_MIN:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
+    static EXPLICIT_MIN:Cell<Option<(HWND,u32,u64)>>=const{Cell::new(None)};
+}
+const MIN_GEOMETRY_TTL:u64=1600;
+const MIN_EVENT_TTL:u64=250;
+const EXPLICIT_MIN_TTL:u64=800;
+unsafe fn window_pid(w:HWND)->Option<u32>{
+    let mut pid=0;
+    (GetWindowThreadProcessId(w,&mut pid)!=0&&pid!=0).then_some(pid)
+}
+fn recent_min_match(w:HWND,pid:u32,now:u64,entry:Option<(HWND,u32,u64)>)->bool{
+    entry.is_some_and(|(h,p,at)|h==w&&p==pid&&now.saturating_sub(at)<=EXPLICIT_MIN_TTL)
+}
+unsafe fn remember_min_geometry(){
+    let w=GetForegroundWindow();
+    // Only ordinary windows already represented by the primary Dock.
+    if w.is_null()||!BTNS.with_borrow(|b|b.iter().take(PRIMARY_N.get()).any(|b|b.wins.contains(&w))){return;}
+    if let (Some(pid),Some(plan))=(window_pid(w),dock_transition_plan(w)){
+        LAST_MIN_GEOMETRY.set(Some(NativeMinFeedback{hwnd:w,pid,plan,at:now_ms()}));
+    }
+}
+unsafe fn native_min_started(w:HWND){
+    let Some(pid)=window_pid(w)else{return;};
+    let now=now_ms();
+    if recent_min_match(w,pid,now,EXPLICIT_MIN.get()){return;}
+    // If delivered while still visible, use exact current geometry.
+    let plan=dock_transition_plan(w).or_else(||{
+        let cached=LAST_MIN_GEOMETRY.get()?;
+        (cached.hwnd==w&&cached.pid==pid&&now.saturating_sub(cached.at)<=MIN_GEOMETRY_TTL).then_some(cached.plan)
+    });
+    if let Some(plan)=plan{
+        LAST_MIN_GEOMETRY.set(None);
+        PENDING_NATIVE_MIN.set(Some(NativeMinFeedback{hwnd:w,pid,plan,at:now}));
+    }
+}
+unsafe fn flush_native_min(){
+    let Some(event)=PENDING_NATIVE_MIN.replace(None)else{return;};
+    let now=now_ms();
+    let bar=BAR.load(Relaxed) as HWND;
+    if now.saturating_sub(event.at)>MIN_EVENT_TTL||!dock()||!animate_ui()
+        ||visual_profile()!=VisualProfile::Aesthetic||bar.is_null()||IsWindowVisible(bar)==0
+        ||window_pid(event.hwnd)!=Some(event.pid)
+        ||recent_min_match(event.hwnd,event.pid,now,EXPLICIT_MIN.get()){return;}
+    // Never initiate or delay native minimization from a notification.
+    if IsIconic(event.hwnd)!=0{
+        genie_overlay::start(event.plan,genie_overlay::Direction::Minimize);
+    }
+}
+fn clear_min_feedback(){
+    LAST_MIN_GEOMETRY.set(None);
+    PENDING_NATIVE_MIN.set(None);
+    EXPLICIT_MIN.set(None);
+}
+#[cfg(test)]
+mod native_min_feedback_tests{
+    use super::*;
+    #[test]
+    fn explicit_minimize_events_are_deduplicated_by_handle_pid_and_age(){
+        let w=1usize as HWND;
+        let other=2usize as HWND;
+        let entry=Some((w,123,100));
+        assert!(recent_min_match(w,123,150,entry));
+        assert!(!recent_min_match(w,124,150,entry));
+        assert!(!recent_min_match(other,123,150,entry));
+        assert!(!recent_min_match(w,123,100+EXPLICIT_MIN_TTL+1,entry));
+    }
+}
+
 unsafe fn minimize(w:HWND){
     genie_overlay::stop();
+    PENDING_NATIVE_MIN.set(None);
+    LAST_MIN_GEOMETRY.set(None);
+    EXPLICIT_MIN.set(window_pid(w).map(|pid|(w,pid,now_ms())));
     let plan=dock_transition_plan(w);
     note_minimize(w);
     ShowWindow(w,SW_MINIMIZE);
@@ -2581,6 +2664,7 @@ unsafe fn bring_from_dock(w:HWND){
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
+    PENDING_NATIVE_MIN.set(None);
     genie_overlay::stop();
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
@@ -2718,6 +2802,15 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let relevant = match ev {
         0x0003 => {
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
+            remember_min_geometry();
+            true
+        }
+        0x0016 => { // EVENT_SYSTEM_MINIMIZESTART: existing notification, not a new hook
+            if known(){native_min_started(w);}
+            true
+        }
+        0x0017 => { // EVENT_SYSTEM_MINIMIZEEND: discard any stale candidate for this window
+            if PENDING_NATIVE_MIN.get().is_some_and(|p|p.hwnd==w){PENDING_NATIVE_MIN.set(None);}
             true
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
@@ -4288,6 +4381,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
+            flush_native_min();
             repaint_if_changed(hwnd, false);
         }
         WM_TIMER => {
@@ -4304,6 +4398,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 refresh_windows(); // safety net for a window event the hook did not report
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
+            remember_min_geometry();
             drag_hover(hwnd);
             keep_in_place(hwnd);
             repaint_if_changed(hwnd, true);
@@ -4396,12 +4491,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => {genie_overlay::stop();release_frame();place(hwnd);}
+        WM_DISPLAYCHANGE => {clear_min_feedback();genie_overlay::stop();release_frame();place(hwnd);}
         WM_SETTINGCHANGE if wp==0x1043 => {refresh_motion_preference();if !animate_ui(){genie_overlay::stop();}InvalidateRect(hwnd,null(),0);}
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
+            clear_min_feedback();
             genie_overlay::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
