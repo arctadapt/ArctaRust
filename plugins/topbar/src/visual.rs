@@ -249,7 +249,7 @@ mod glint_tests{
     #[test]
     fn squircle_keeps_straight_edges_and_symmetric_corners(){
         let d=|x,y|squircle_edge_distance(x,y,160.0,60.0,20.0);
-        assert!(d(0.5,0.5)<-0.5);
+        assert!(d(0.5,0.5) < -0.5);
         assert!(d(80.0,30.0)>0.5);
         assert!((d(80.0,0.5)-0.5).abs()<0.0001);
         assert_eq!(d(8.0,8.0),d(152.0,52.0));
