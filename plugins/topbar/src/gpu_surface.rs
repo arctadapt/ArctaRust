@@ -14,7 +14,7 @@ use windows::Win32::{
         Dxgi::{IDXGIAdapter, IDXGIDevice, Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED}},
     },
 };
-use super::compositor::{animation_on, tracks};
+use super::compositor::{animation_on, tracks, GENIE_DURATION_SECONDS, GENIE_FRAMES};
 use super::genie::Bounds;
 
 struct Gpu {
@@ -361,7 +361,7 @@ impl Gpu {
             root.AddVisual(&dock_visual,true,None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>)?;
             let animated=|v:&[f32], divisor:f32| {
                 let values=preview_curve(v,divisor);
-                animation_on(&self.desktop,&values,1.26).ok_or_else(||Error::from_hresult(E_FAIL))
+                animation_on(&self.desktop,&values,GENIE_DURATION_SECONDS*3.0).ok_or_else(||Error::from_hresult(E_FAIL))
             };
             for (i,b) in data.iter().enumerate() {
                 let visual=self.desktop.CreateVisual()?;
@@ -382,14 +382,15 @@ impl Gpu {
     }
 }
 
-// 32 intervals of hold, 32 of motion, 32 of hold. The visible movement
-// therefore remains 420 ms even though the full timeline is 1.26 s.
+// Equal intervals of hold, motion and hold. The middle interval matches
+// the live fallback's duration, independent of the track sample count.
 fn preview_curve(values:&[f32], divisor:f32)->Vec<f32> {
-    if values.len()!=33 || !divisor.is_finite() || divisor<=0.0 {return Vec::new();}
-    let mut out=Vec::with_capacity(97);
-    out.extend(std::iter::repeat_n(values[0]/divisor,32));
+    if values.len()!=GENIE_FRAMES+1 || !divisor.is_finite() || divisor<=0.0
+        || !values.iter().all(|v|v.is_finite()) {return Vec::new();}
+    let mut out=Vec::with_capacity(GENIE_FRAMES*3+1);
+    out.extend(std::iter::repeat_n(values[0]/divisor,GENIE_FRAMES));
     out.extend(values.iter().map(|v|v/divisor));
-    out.extend(std::iter::repeat_n(values[32]/divisor,32));
+    out.extend(std::iter::repeat_n(values[GENIE_FRAMES]/divisor,GENIE_FRAMES));
     out
 }
 
