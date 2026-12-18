@@ -5,6 +5,7 @@ use super::*;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
+    static HOVER: Cell<Option<Action>> = const { Cell::new(None) };
     static MODEL: RefCell<Option<Model>> = const { RefCell::new(None) };
     static STRIP_FONT: Cell<(HFONT,u64)> = const {Cell::new((null_mut(),0))};
     static APP_NAME: RefCell<(HWND,u64,String)> = const { RefCell::new((null_mut(),0,String::new())) };
@@ -48,6 +49,11 @@ fn zones(width: i32, unit: i32) -> Zones {
 }
 
 impl Zones {
+    fn bounds(self, action:Action)->(i32,i32){
+        match action{Action::Apps=>self.apps,Action::Search=>self.search,
+            Action::Settings=>self.settings,Action::Mission=>self.mission,
+            Action::Controls=>self.controls,Action::Calendar=>self.calendar}
+    }
     fn hit(self, x: i32) -> Option<Action> {
         [(self.apps, Action::Apps), (self.search, Action::Search),
          (self.settings, Action::Settings), (self.mission, Action::Mission), (self.controls, Action::Controls),
@@ -152,6 +158,7 @@ pub(super) unsafe fn visibility(fullscreen: bool) {
     let visible = IsWindowVisible(w) != 0;
     let hide=fullscreen||foreground_overlaps_header(w);
     if hide && visible {
+        HOVER.set(None);
         ShowWindow(w, SW_HIDE);
     } else if !hide && !visible {
         ShowWindow(w, SW_SHOWNOACTIVATE);
@@ -170,6 +177,7 @@ pub(super) unsafe fn refresh() {
 }
 
 pub(super) unsafe fn release() {
+    HOVER.set(None);
     let w = WINDOW.replace(null_mut());
     if !w.is_null() { DestroyWindow(w); }
     MODEL.with_borrow_mut(|model| *model = None);
@@ -215,6 +223,13 @@ unsafe fn paint_strip(hwnd: HWND) {
     let old=if font.is_null(){null_mut()}else{SelectObject(dc,font)};
     SetBkMode(dc, TRANSPARENT as i32);
     let z = zones(rc.right, sc(68));
+    if let Some(action)=HOVER.get(){
+        let (left,right)=z.bounds(action);
+        if right-left>sc(8) && rc.bottom>sc(6){
+            let hover= mix(material,fg,if model.profile==VisualProfile::Performance{0.08}else{0.10});
+            fill(dc,RECT{left:left+sc(3),right:right-sc(3),top:sc(2),bottom:rc.bottom-sc(2)},hover,sc(10));
+        }
+    }
     let label = |s: &str, bounds: (i32, i32), flags: u32| {
         if bounds.1 - bounds.0 > 2 * sc(4) {
             text(dc, s, RECT { left: bounds.0 + sc(4), right: bounds.1 - sc(4), top: 0, bottom: rc.bottom - 1 }, fg, flags);
@@ -242,6 +257,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PAINT => { paint_strip(hwnd); 0 }
         WM_ERASEBKGND => 1,
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEMOVE => {
+            let mut rc:RECT=zeroed();
+            GetClientRect(hwnd,&mut rc);
+            let next=zones(rc.right,sc(68)).hit((lp&0xffff) as i16 as i32);
+            if HOVER.replace(next)!=next{InvalidateRect(hwnd,null(),0);}
+            let mut track=TRACKMOUSEEVENT{cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
+            TrackMouseEvent(&mut track);
+            0
+        }
+        WM_MOUSELEAVE => {if HOVER.replace(None).is_some(){InvalidateRect(hwnd,null(),0);}0}
         WM_LBUTTONUP => {
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
@@ -289,6 +314,16 @@ mod tests {
         assert!(!header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,false));
         assert!(header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,true));
         assert!(!header_obstructs(RECT{left:0,top:28,right:1920,bottom:1040},header,false));
+    }
+    #[test]
+    fn hover_bounds_match_click_targets(){
+        for width in [240,720,1920]{
+            let z=zones(width,68);
+            for action in [Action::Apps,Action::Search,Action::Settings,Action::Mission,Action::Controls,Action::Calendar]{
+                let (a,b)=z.bounds(action);
+                if a<b{assert_eq!(z.hit(a),Some(action));assert_eq!(z.hit(b-1),Some(action));}
+            }
+        }
     }
     #[test]
     fn zones_are_disjoint_even_on_narrow_screens() {
