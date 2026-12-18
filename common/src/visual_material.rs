@@ -81,6 +81,24 @@ pub fn glass_body(bg:u32,accent:u32,vertical:f32,detail:f32)->u32 {
     blend(blend(base,0xffffff,shine*q),0,depth*q)
 }
 
+/// Original two-dimensional, neutral Dock material. Coordinates are
+/// normalized; the result is opaque COLORREF, not sampled desktop pixels.
+/// Cost is bounded by the caller's cached grid, independent of hover rate.
+pub fn dock_glass(bg:u32,x:f32,y:f32,detail:f32)->u32{
+    let unit=|v:f32|if v.is_finite(){v.clamp(0.0,1.0)}else{0.5};
+    let (x,y)=(unit(x),unit(y));
+    let q=if detail.is_finite(){detail.clamp(0.0,1.0)}else{0.0};
+    if q==0.0{return bg&0xffffff;}
+    let is_dark=dark(bg);
+    let neutral=if is_dark{0x3b3733}else{0xf1efed};
+    let body=blend(bg,neutral,0.22*q);
+    // Broad asymmetric reflections with softer depth at the lower edge.
+    let upper=(1.0-y).powi(3)*(0.10+0.16*(1.0-x).powi(2));
+    let lower=y.powi(4)*(0.045+0.09*x.powi(2));
+    let edge=(2.0*(x-0.5).abs()).powi(5)*0.055;
+    blend(blend(body,0xffffff,(upper+edge)*q),0,lower*q)
+}
+
 /// A soft inner reflection derived from the material, no extra texture.
 pub fn glass_inner_edge(bg:u32,rim:u32,depth:f32)->u32 {
     let t=if depth.is_finite(){depth.clamp(0.0,1.0)}else{1.0};
@@ -144,6 +162,20 @@ mod tests {
         assert_eq!(glass_chrome(0xeeeeee,0xffffff,0.0),0xeeeeee);
         assert_eq!(glass_inner_edge(0x202020,0xffffff,1.0),0x202020);
         assert!(glass_inner_edge(0x202020,0xffffff,0.0)>0x202020);
+    }
+    #[test]
+    fn dock_material_preserves_flat_mode_and_has_spatial_highlights(){
+        for bg in [0,0x202020,0xeeeeee,0xffffff]{
+            assert_eq!(dock_glass(bg,0.0,0.0,0.0),bg);
+            assert_eq!(dock_glass(bg,f32::NAN,f32::INFINITY,f32::NAN),bg);
+            for i in 0..=16{for j in 0..=16{
+                assert!(dock_glass(bg,i as f32/16.0,j as f32/16.0,1.0)<=0xffffff);
+            }}
+        }
+        let bg=0x202020;
+        assert!(dock_glass(bg,0.0,0.0,1.0)>dock_glass(bg,1.0,0.0,1.0));
+        assert!(dock_glass(bg,0.0,0.0,1.0)>dock_glass(bg,0.0,1.0,1.0));
+        assert_ne!(dock_glass(bg,0.5,0.5,0.65),dock_glass(bg,0.5,0.5,1.0));
     }
     #[test]
     fn rim_and_sidebar_have_visible_separation() {

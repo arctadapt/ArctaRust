@@ -3107,14 +3107,21 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let profile=visual_profile();
     let lit = mix(p.bg, p.text, 0.045);
     if dock() && !vert() {
-        let bands=profile.glass_bands().min(h).max(1);
-        for i in 0..bands {
-            let top=i*h/bands;
-            let bottom=(i+1)*h/bands;
-            let t=(i as f32+0.5)/bands as f32;
-            // Neutral material instead of the Windows accent tint.
-            let c=winrust_common::visual_material::glass_body(p.bg,mix(p.bg,p.text,0.16),t,profile.glass_detail());
-            fill(dc,RECT{left:0,top,right:cr.right,bottom},c,0);
+        // Bounded spatial material grid; generated only on a background
+        // cache miss. Performance stays flat, with no extra frame timer.
+        let rows=profile.glass_bands().min(h).max(1);
+        let cols=match profile{VisualProfile::Performance=>1,VisualProfile::Balanced=>16,VisualProfile::Aesthetic=>32}.min(cr.right).max(1);
+        for i in 0..rows{
+            let top=i*h/rows;
+            let bottom=(i+1)*h/rows;
+            let y=(i as f32+0.5)/rows as f32;
+            for j in 0..cols{
+                let left=j*cr.right/cols;
+                let right=(j+1)*cr.right/cols;
+                let x=(j as f32+0.5)/cols as f32;
+                let color=winrust_common::visual_material::dock_glass(p.bg,x,y,profile.glass_detail());
+                fill(dc,RECT{left,top,right,bottom},color,0);
+            }
         }
     } else if vert() {
         fill(dc, cr, pal().bg, 0);
@@ -3150,7 +3157,7 @@ unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
             fill(dc, RECT { left, top: 1, right, bottom: 2 }, upper, 0);
             fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, lower, 0);
             if profile==VisualProfile::Aesthetic && h>=8 {
-                let material=winrust_common::visual_material::glass_body(p.bg,mix(p.bg,p.text,0.16),0.0,1.0);
+                let material=winrust_common::visual_material::dock_glass(p.bg,t,0.05,1.0);
                 let inner=winrust_common::visual_material::glass_inner_edge(material,upper,0.25);
                 fill(dc,RECT{left,top:2,right,bottom:3},inner,0);
             }
