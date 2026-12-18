@@ -3272,7 +3272,9 @@ unsafe fn paint(hwnd: HWND) {
     // A failed allocation falls back to direct GDI paint, never a null DC.
     let dc=frame.as_ref().map_or(wdc,|b|b.dc);
     let background=bg_layer(wdc,cr);
-    if background.is_null() || BitBlt(dc,0,0,cr.right,h,background,0,0,SRCCOPY)==0 {
+    let background_copied=!background.is_null() && BitBlt(dc,0,0,cr.right,h,background,0,0,SRCCOPY)!=0;
+    let background_key=if background_copied{BG.get().2}else{0};
+    if !background_copied {
         fill(dc,cr,pal().bg,0);
     }
     SetBkMode(dc, TRANSPARENT as i32);
@@ -3464,7 +3466,9 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc,of);
     if let Some(mut frame)=frame {
         let visible=IsWindowVisible(hwnd)!=0;
-        let presented=visible && !FULLSCREEN.load(Relaxed) && gpu_surface::present_live(hwnd,&mut frame);
+        let (cached_dc,_,cached_key)=BG.get();
+        let key=if cached_dc==background && cached_key==background_key{background_key}else{0};
+        let presented=visible && !FULLSCREEN.load(Relaxed) && gpu_surface::present_live(hwnd,&mut frame,background,key);
         if !presented {BitBlt(wdc,0,0,cr.right,h,dc,0,0,SRCCOPY);}
         if visible {FRAME.set(Some(frame));}
     }
@@ -4697,12 +4701,13 @@ fn main() {
         RegisterClassW(&wc);
         // Experimental per-session opt-in. Default startup and transparent
         // Dock continue to use the original layered GDI window.
-        let gpu_requested=std::env::args().any(|a|a=="--gpu-dock") && gpu_surface::live_eligible();
+        let split_requested=std::env::args().any(|a|a=="--gpu-glass-dock");
+        let gpu_requested=(split_requested || std::env::args().any(|a|a=="--gpu-dock")) && gpu_surface::live_eligible();
         let base_ex=WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
         let mut hwnd=CreateWindowExW(base_ex|if gpu_requested{0}else{WS_EX_LAYERED},class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
         if hwnd.is_null() && gpu_requested {
             hwnd=CreateWindowExW(base_ex|WS_EX_LAYERED,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
-        }else if !hwnd.is_null() && gpu_requested {gpu_surface::register_live(hwnd);}
+        }else if !hwnd.is_null() && gpu_requested {gpu_surface::register_live(hwnd,split_requested);}
         // Do not hide Explorer or reserve work area if our window failed.
         if hwnd.is_null(){return;}
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
