@@ -13,6 +13,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 
 const DURATION_MS:u64=480;
+// Minimum elapsed time after submitting the terminal frame, independent of timer cadence.
+const FINAL_DWELL_MS:u64=32;
 const BANDS:usize=24;
 const KEY:u32=0x00ff00ff;
 
@@ -170,15 +172,17 @@ impl RestoreRequest{
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum RestoreStep{Cancel,Draw,Finish}
-fn restore_step(valid:bool,animate:bool,final_frame:bool)->RestoreStep{
+enum RestoreStep{Cancel,Draw,Hold,Finish}
+fn restore_step(valid:bool,animate:bool,final_frame_age:Option<u64>)->RestoreStep{
     if !valid{RestoreStep::Cancel}
-    else if !animate||final_frame{RestoreStep::Finish}
-    else{RestoreStep::Draw}
+    else if !animate{RestoreStep::Finish}
+    else if let Some(age)=final_frame_age{
+        if age>=FINAL_DWELL_MS{RestoreStep::Finish}else{RestoreStep::Hold}
+    }else{RestoreStep::Draw}
 }
 #[derive(Clone,Copy)]
 struct Transition{window:HWND,plan:Plan,began:u64,direction:Direction,
-    restore:Option<RestoreRequest>,final_frame:bool}
+    restore:Option<RestoreRequest>,final_frame_at:Option<u64>}
 thread_local!{
     static ACTIVE:Cell<Option<Transition>>=const{Cell::new(None)};
     static REGISTERED:Cell<bool>=const{Cell::new(false)};
@@ -232,13 +236,18 @@ unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest
     }else if SetLayeredWindowAttributes(window,KEY,direction.opacity(0),LWA_COLORKEY|LWA_ALPHA)==0{
         DestroyWindow(window);return false;
     }
-    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction,restore,final_frame:false}));
-    if SetTimer(window,1,16,None)==0{stop();return false;}
+    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction,restore,final_frame_at:None}));
     InvalidateRect(window,null(),0);
     UpdateWindow(window);
     if SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{
         stop();return false;
     }
+    // Preparation and visibility can take time. Start the elapsed clock
+    // only once our host has been shown, not during window setup.
+    let Some(mut active)=ACTIVE.get().filter(|a|a.window==window)else{return false;};
+    active.began=now_ms();
+    ACTIVE.set(Some(active));
+    if SetTimer(window,1,16,None)==0{stop();return false;}
     true
 }
 
@@ -265,9 +274,11 @@ unsafe fn finish_restore(t:Transition,keep_final_frame:bool){
 unsafe fn restore_tick(t:Transition,elapsed:u64){
     let req=t.restore.expect("restore transition");
     let allowed=animate_ui()&&dock()&&visual_profile()==VisualProfile::Aesthetic;
-    match restore_step(req.valid(),allowed,t.final_frame){
+    let age=t.final_frame_at.map(|at|now_ms().saturating_sub(at));
+    match restore_step(req.valid(),allowed,age){
         RestoreStep::Cancel=>stop(),
-        RestoreStep::Finish=>finish_restore(t,t.final_frame),
+        RestoreStep::Hold=>{},
+        RestoreStep::Finish=>finish_restore(t,t.final_frame_at.is_some()),
         RestoreStep::Draw=>{
             let progress=t.direction.progress(elapsed);
             let ok=if let Some(bands)=THUMBNAILS.take(){
@@ -280,10 +291,10 @@ unsafe fn restore_tick(t:Transition,elapsed:u64){
             if !ok{
                 if ACTIVE.get().is_some_and(|a|a.window==t.window){finish_restore(t,false);}
             }else if elapsed>=DURATION_MS{
-                // Submit the full-size thumbnail and give DWM one more
-                // timer interval to compose it before revealing the app.
+                // Keep the full-size thumbnail for a minimum elapsed
+                // interval, even if the next timer arrives early.
                 let mut final_state=t;
-                final_state.final_frame=true;
+                final_state.final_frame_at=Some(now_ms());
                 ACTIVE.set(Some(final_state));
             }
         }
@@ -380,11 +391,14 @@ mod tests{
     }
     #[test]
     fn restore_handoff_waits_for_final_frame_and_respects_cancellation(){
-        assert_eq!(restore_step(true,true,false),RestoreStep::Draw);
-        assert_eq!(restore_step(true,true,true),RestoreStep::Finish);
-        assert_eq!(restore_step(true,false,false),RestoreStep::Finish);
-        assert_eq!(restore_step(false,true,false),RestoreStep::Cancel);
-        assert_eq!(restore_step(false,false,true),RestoreStep::Cancel);
+        assert_eq!(restore_step(true,true,None),RestoreStep::Draw);
+        assert_eq!(restore_step(true,true,Some(0)),RestoreStep::Hold);
+        assert_eq!(restore_step(true,true,Some(FINAL_DWELL_MS-1)),RestoreStep::Hold);
+        assert_eq!(restore_step(true,true,Some(FINAL_DWELL_MS)),RestoreStep::Finish);
+        assert_eq!(restore_step(true,false,None),RestoreStep::Finish);
+        assert_eq!(restore_step(true,false,Some(0)),RestoreStep::Finish);
+        assert_eq!(restore_step(false,true,None),RestoreStep::Cancel);
+        assert_eq!(restore_step(false,false,Some(FINAL_DWELL_MS)),RestoreStep::Cancel);
     }
     #[test]
     fn plan_is_bounded_and_local(){
