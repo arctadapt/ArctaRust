@@ -1081,6 +1081,13 @@ impl PresenterHarness {
             self.fallback();
         }
         if self.try_gpu && self.profile.gpu() {
+            // The private frame is only written on a rebuild. After the
+            // device health check, a retained visual needs no GDI flush,
+            // pixel readback or damage scan until the next rebuild.
+            if !changed && self.backend.is_some() {
+                self.totals.record(w as u32,h as u32,Damage::None);
+                return;
+            }
             let result=(||->Result<Damage>{
                 let pixels=self.frame.as_mut().and_then(|f|f.bgrx()).ok_or_else(||Error::from_hresult(E_FAIL))?;
                 if let Some((sample,presenter))=self.backend.as_mut(){
@@ -1569,6 +1576,27 @@ fn pack_region(width:u32,height:u32,pixels:&[u8],rect:PixelRect,out:&mut Vec<u8>
     true
 }
 
+// Keep the comparison buffer in sync only after a successful commit.
+// Damage ignores BGRX padding, so bytes outside a partial update may
+// differ in the unused fourth channel without changing the next diff.
+fn sync_snapshot(width:u32,height:u32,old:&mut [u8],pixels:&[u8],damage:Damage)->Option<()> {
+    let (pitch,len)=frame_layout(width,height)?;
+    if old.len()!=len || pixels.len()!=len{return None;}
+    match damage {
+        Damage::None=>{},
+        Damage::Full=>old.copy_from_slice(pixels),
+        Damage::Region(rect)=>{
+            if !rect.inside(width,height){return None;}
+            let row_bytes=(rect.right-rect.left) as usize*4;
+            for y in rect.top..rect.bottom {
+                let start=y as usize*pitch as usize+rect.left as usize*4;
+                old[start..start+row_bytes].copy_from_slice(&pixels[start..start+row_bytes]);
+            }
+        }
+    }
+    Some(())
+}
+
 /// Owns one initialized pixel surface. Resize replaces only this surface,
 /// not the device, HWND target, or visual tree.
 struct PixelPresenter {
@@ -1596,7 +1624,9 @@ impl PixelPresenter {
                 }
             }
             unsafe{gpu.desktop.Commit()?;}
-            if let Some(old)=self.previous.as_mut(){old.copy_from_slice(pixels);}
+            if let Some(old)=self.previous.as_mut(){
+                sync_snapshot(width,height,old,pixels,damage).ok_or_else(||Error::from_hresult(E_INVALIDARG))?;
+            }
             Ok(damage)
         }else{
             let replacement=Self::new(gpu,width,height,pixels,self.previous.is_some())?;
@@ -2170,6 +2200,36 @@ mod tests {
         let tile=preview_tiles(432,72)[0];
         assert_eq!(tile_at(432,72,(tile[0]+10.0) as i32,(tile[1]+10.0) as i32),Some(0));
         assert_eq!(tile_at(432,72,-1,-1),None);
+    }
+    #[test]
+    fn snapshot_tracks_successive_edits_and_erasure_at_edges() {
+        let mut old=vec![0u8;8*6*4];
+        let mut frame=old.clone();
+        for (x,y,value) in [(7usize,5usize,42u8),(0,0,17),(7,5,0),(0,0,0)] {
+            frame[(y*8+x)*4+1]=value;
+            frame[3]^=255;
+            let damage=frame_damage(8,6,&old,&frame).unwrap();
+            assert!(matches!(damage,Damage::Region(_)));
+            sync_snapshot(8,6,&mut old,&frame,damage).unwrap();
+            assert_eq!(frame_damage(8,6,&old,&frame),Some(Damage::None));
+        }
+        frame.fill(29);
+        sync_snapshot(8,6,&mut old,&frame,Damage::Full).unwrap();
+        assert_eq!(old,frame);
+    }
+    #[test]
+    fn snapshot_copies_only_valid_damage_rows() {
+        let mut old=vec![0u8;8*6*4];
+        let frame=vec![1u8;old.len()];
+        let region=|right|Damage::Region(PixelRect{left:3,top:2,right,bottom:5});
+        assert!(sync_snapshot(8,6,&mut old,&frame,region(9)).is_none());
+        assert!(sync_snapshot(8,6,&mut old,&[],Damage::Full).is_none());
+        assert!(old.iter().all(|&b|b==0));
+        sync_snapshot(8,6,&mut old,&frame,region(5)).unwrap();
+        for (i,pixel) in old.chunks_exact(4).enumerate(){
+            let changed=(3..5).contains(&(i%8)) && (2..5).contains(&(i/8));
+            assert_eq!(pixel,&[u8::from(changed);4]);
+        }
     }
     #[test]
     fn frame_damage_skips_equal_and_ignored_alpha() {
