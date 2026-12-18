@@ -122,25 +122,35 @@ fn overlaps_header(app:RECT,header:RECT)->bool{
         && app.top<header.bottom.saturating_sub(1) && app.bottom>header.top
 }
 
-// Some maximized apps keep their old bounds when work area changes.
-// Keep the header from masking their title bar until the app leaves
-// that area. A normally maximized app below the reserved strip is fine.
-unsafe fn maximized_overlaps_header(header:HWND)->bool{
+// Custom-frame applications may fill the screen without reporting
+// IsZoomed. Yield the header when a maximized or screen-width app
+// overlaps it, but keep it for ordinary smaller floating windows.
+fn header_obstructs(app:RECT,header:RECT,zoomed:bool)->bool{
+    overlaps_header(app,header) && (zoomed ||
+        (app.left<=header.left.saturating_add(2) &&
+         app.right>=header.right.saturating_sub(2)))
+}
+
+unsafe fn foreground_overlaps_header(header:HWND)->bool{
     let app=GetForegroundWindow();
-    if app.is_null()||IsWindowVisible(app)==0||IsIconic(app)!=0||IsZoomed(app)==0
+    if app.is_null()||IsWindowVisible(app)==0||IsIconic(app)!=0
         ||window_pid(app)==Some(std::process::id()){return false;}
     let monitor=MonitorFromWindow(header,MONITOR_DEFAULTTONULL);
     if monitor.is_null()||MonitorFromWindow(app,MONITOR_DEFAULTTONULL)!=monitor{return false;}
+    let mut cls=[0u16;64];
+    let n=GetClassNameW(app,cls.as_mut_ptr(),64).max(0) as usize;
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(),
+        "Progman"|"WorkerW"|"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"|"RustExplorer"){return false;}
     let mut strip:RECT=zeroed();
     if GetWindowRect(header,&mut strip)==0{return false;}
-    overlaps_header(frame(app),strip)
+    header_obstructs(frame(app),strip,IsZoomed(app)!=0)
 }
 
 pub(super) unsafe fn visibility(fullscreen: bool) {
     let w = WINDOW.get();
     if w.is_null() { return; }
     let visible = IsWindowVisible(w) != 0;
-    let hide=fullscreen||maximized_overlaps_header(w);
+    let hide=fullscreen||foreground_overlaps_header(w);
     if hide && visible {
         ShowWindow(w, SW_HIDE);
     } else if !hide && !visible {
@@ -271,6 +281,14 @@ mod tests {
         assert!(overlaps_header(RECT{left:0,top:0,right:1920,bottom:1080},header));
         assert!(!overlaps_header(RECT{left:0,top:28,right:1920,bottom:1080},header));
         assert!(!overlaps_header(RECT{left:1920,top:0,right:3200,bottom:1080},header));
+    }
+    #[test]
+    fn custom_frame_apps_yield_header_without_is_zoomed(){
+        let header=RECT{left:0,top:0,right:1920,bottom:28};
+        assert!(header_obstructs(RECT{left:1,top:0,right:1919,bottom:1040},header,false));
+        assert!(!header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,false));
+        assert!(header_obstructs(RECT{left:20,top:0,right:900,bottom:700},header,true));
+        assert!(!header_obstructs(RECT{left:0,top:28,right:1920,bottom:1040},header,false));
     }
     #[test]
     fn zones_are_disjoint_even_on_narrow_screens() {
