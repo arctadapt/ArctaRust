@@ -3612,8 +3612,12 @@ unsafe fn paint(hwnd: HWND) {
         if visible {FRAME.set(Some(frame));}
     }
     if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
-        let ticking=SetTimer(hwnd, 4, render_profile().frame_ms(), None)!=0;
-        DOCK_TICK.set(ticking && dock() && animate_ui());
+        // Balanced/Aesthetic share the 16 ms cadence. Keep an armed Dock
+        // timer rather than restarting its interval on every paint.
+        let animated_dock=dock() && animate_ui();
+        let ticking=(animated_dock && DOCK_TICK.get())
+            || SetTimer(hwnd,4,render_profile().frame_ms(),None)!=0;
+        DOCK_TICK.set(ticking && animated_dock);
     } else {
         DOCK_TICK.set(false);
         KillTimer(hwnd, 4);
