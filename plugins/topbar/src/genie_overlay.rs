@@ -2,7 +2,8 @@
 //! source is still minimized. Only after the final thumbnail frame do we
 //! invoke native restore. No window pixel readback, capture hooks, global
 //! animation settings or changes to the source window's opacity/style.
-//! Minimize retains the bounded synthetic feedback.
+//! Explicit Dock minimize can reuse the protected-content-aware DWM thumbnail
+//! path after native minimization; unavailable thumbnails use synthetic feedback.
 use super::*;
 use super::genie::{Bounds,strip};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -94,7 +95,7 @@ unsafe fn source_allowed(w:HWND)->Option<u32>{
     Some(pid)
 }
 impl ThumbnailBands{
-    unsafe fn try_new(host:HWND,source:HWND,plan:Plan)->Option<Self>{
+    unsafe fn try_new(host:HWND,source:HWND,plan:Plan,direction:Direction)->Option<Self>{
         let pid=source_allowed(source)?;
         let mut composed=0;
         if DwmIsCompositionEnabled(&mut composed)!=0||composed==0{return None;}
@@ -114,7 +115,7 @@ impl ThumbnailBands{
         let h=plan.source.bottom-plan.source.top;
         if (this.size.cx as f32) <w*0.5 || (this.size.cy as f32) <h*0.5
             || (this.size.cx as f32) >w*2.0 || (this.size.cy as f32) >h*2.0{return None;}
-        this.update(plan,1.0,255).then_some(this)
+        this.update(plan,direction.progress(0),255).then_some(this)
     }
     unsafe fn update(&self,plan:Plan,progress:f32,opacity:u8)->bool{
         if source_allowed(self.source)!=Some(self.pid){return false;}
@@ -198,14 +199,20 @@ pub(super) unsafe fn stop(){
 }
 
 pub(super) unsafe fn start(plan:Plan,direction:Direction){
-    if direction==Direction::Minimize{let _=start_impl(plan,direction,None);}
+    if direction==Direction::Minimize{let _=start_impl(plan,direction,None,None);}
+}
+// Only the explicit Dock click calls this. The source is already minimized;
+// do not delay native minimize or change any external window styles.
+pub(super) unsafe fn start_minimize(plan:Plan,source:HWND){
+    if source_allowed(source).is_some() && start_impl(plan,Direction::Minimize,None,Some(source)){return;}
+    start(plan,Direction::Minimize);
 }
 pub(super) fn restoring(source:HWND)->bool{
     ACTIVE.get().and_then(|t|t.restore).is_some_and(|r|r.source==source)
 }
 pub(super) unsafe fn start_restore(plan:Plan,source:HWND)->bool{
     let Some(pid)=source_allowed(source)else{return false;};
-    start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}))
+    start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}),None)
 }
 // A separate transparent composition host is only used for synthetic
 // minimize feedback when the user already has an active GPU Dock.
@@ -237,7 +244,7 @@ unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE)->bool{
     if SetTimer(window,1,16,None)==0{stop();return false;}
     true
 }
-unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>)->bool{
+unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>,minimized_source:Option<HWND>)->bool{
     stop();
     let class=wide("ArctaRustGenieProxy");
     let instance=GetModuleHandleW(null());
@@ -246,21 +253,22 @@ unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest
         if RegisterClassW(&wc)==0{return false;}
         REGISTERED.set(true);
     }
-    if restore.is_none() && start_gpu_feedback(plan,&class,instance){return true;}
+    let thumbnail_source=restore.map(|r|r.source).or(minimized_source);
+    if thumbnail_source.is_none() && start_gpu_feedback(plan,&class,instance){return true;}
     let r=plan.host;
     // DWM draws the restore thumbnails into a regular top-level host.
     // Its region excludes the surrounding desktop and it cannot take focus.
     let ex=WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE
-        |if restore.is_some(){0}else{WS_EX_LAYERED};
+        |if thumbnail_source.is_some(){0}else{WS_EX_LAYERED};
     let window=CreateWindowExW(ex,
         class.as_ptr(),null(),WS_POPUP|WS_DISABLED,r.left,r.top,r.right-r.left,r.bottom-r.top,
         null_mut(),null_mut(),instance,null());
     if window.is_null(){return false;}
-    if let Some(req)=restore{
-        if !req.valid() || !clip_to_bands(window,plan,1.0){
+    if let Some(source)=thumbnail_source{
+        if restore.is_some_and(|req|!req.valid()) || !clip_to_bands(window,plan,direction.progress(0)){
             DestroyWindow(window);return false;
         }
-        let Some(bands)=ThumbnailBands::try_new(window,req.source,plan)else{
+        let Some(bands)=ThumbnailBands::try_new(window,source,plan,direction)else{
             DestroyWindow(window);return false;
         };
         THUMBNAILS.set(Some(bands));
@@ -346,6 +354,17 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
                 let elapsed=now_ms().saturating_sub(t.began);
                 if t.restore.is_some(){restore_tick(t,elapsed);}
                 else if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                else if THUMBNAILS.with_borrow(|b|b.is_some()){
+                    // No alternative content acquisition if DWM or the source becomes invalid.
+                    let progress=t.direction.progress(elapsed);
+                    let ok=if let Some(bands)=THUMBNAILS.take(){
+                        let ok=clip_to_bands(h,t.plan,progress)&&bands.update(t.plan,progress,255);
+                        if ok&&ACTIVE.get().is_some_and(|a|a.window==h){
+                            THUMBNAILS.set(Some(bands));true
+                        }else{false}
+                    }else{false};
+                    if !ok&&ACTIVE.get().is_some_and(|a|a.window==h){stop();}
+                }
                 else if GPU_FEEDBACK.with_borrow(|g|g.is_some()){
                     if !GPU_FEEDBACK.with_borrow(|g|g.as_ref().is_some_and(|g|g.healthy())){stop();}
                 }
@@ -363,9 +382,10 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             GetClientRect(h,&mut rc);
             if !dc.is_null() && !GPU_FEEDBACK.with_borrow(|g|g.is_some()){
                 let transition=ACTIVE.get().filter(|t|t.window==h);
-                let restoring=transition.is_some_and(|t|t.restore.is_some());
-                solid(dc,rc,if restoring{rgb(28,32,38)}else{KEY});
-                if let Some(t)=transition.filter(|t|t.restore.is_none()){
+                let has_thumbnail=THUMBNAILS.with_borrow(|b|b.is_some())
+                    || transition.is_some_and(|t|t.restore.is_some());
+                solid(dc,rc,if has_thumbnail{rgb(28,32,38)}else{KEY});
+                if let Some(t)=transition.filter(|_|!has_thumbnail){
                     let elapsed=now_ms().saturating_sub(t.began);
                     let p=t.direction.progress(elapsed);
                     for i in 0..BANDS{
@@ -406,6 +426,20 @@ mod tests{
         assert_eq!(bottom,503);
         assert!(source_band(720,23,0).is_none());
         assert!(source_band(720,500,BANDS).is_none());
+    }
+    #[test]
+    fn thumbnail_initial_bands_match_direction(){
+        let p=plan(rect(10,20,810,620),rect(400,900,450,950),1000,1000).unwrap();
+        for direction in [Direction::Minimize,Direction::Restore]{
+            let start=direction.progress(0);
+            let first=destination_band(p,0,start).unwrap();
+            let last=destination_band(p,BANDS-1,start).unwrap();
+            let expected=if direction==Direction::Minimize{p.source}else{p.slot};
+            assert_eq!(first.left,expected.left as i32);
+            assert_eq!(first.top,expected.top as i32);
+            assert_eq!(last.right,expected.right as i32);
+            assert_eq!(last.bottom,expected.bottom as i32);
+        }
     }
     #[test]
     fn directions_are_complementary_and_restore_stays_opaque(){
