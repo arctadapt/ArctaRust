@@ -2,10 +2,10 @@
 //! source is still minimized. Only after the final thumbnail frame do we
 //! invoke native restore. No window pixel readback, capture hooks, global
 //! animation settings or changes to the source window's opacity/style.
-//! Explicit Dock minimize can reuse the protected-content-aware DWM thumbnail
-//! path after native minimization; unavailable thumbnails use synthetic feedback.
+//! Native and Dock minimize reuse the protected-content-aware thumbnail path
+//! after Windows confirms minimization; unavailable thumbnails use synthetic feedback.
 use super::*;
-use super::genie::{Bounds,strip};
+use super::genie::{Bounds,strip,GENIE_BANDS};
 use windows_sys::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES,DWM_TNP_RECTDESTINATION,DWM_TNP_RECTSOURCE,
     DWM_TNP_VISIBLE,DWM_TNP_OPACITY,DWM_TNP_SOURCECLIENTAREAONLY,
@@ -16,7 +16,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 const DURATION_MS:u64=super::compositor::GENIE_DURATION_MS;
 // Minimum elapsed time after submitting the terminal frame, independent of timer cadence.
 const FINAL_DWELL_MS:u64=32;
-const BANDS:usize=24;
+const BANDS:usize=GENIE_BANDS;
 const KEY:u32=0x00ff00ff;
 
 #[derive(Clone,Copy)]
@@ -47,10 +47,17 @@ impl Direction{
         let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
         super::compositor::genie_progress(t,self==Self::Restore)
     }
-    fn opacity(self,elapsed:u64)->u8{
-        if self==Self::Restore {return 255;}
+    fn content_opacity(self,elapsed:u64)->u8{
+        if self==Self::Restore{return 255;}
+        // Hold the window's visual mass while it deforms. Only fade as
+        // the narrow end reaches the Dock, rather than vanishing early.
         let t=(elapsed as f32/DURATION_MS as f32).clamp(0.0,1.0);
-        (205.0*(1.0-t*t)).round() as u8
+        let q=((t-0.72)/0.28).clamp(0.0,1.0);
+        (255.0*(1.0-q*q*(3.0-2.0*q))).round() as u8
+    }
+    fn opacity(self,elapsed:u64)->u8{
+        if self==Self::Restore{return 255;}
+        (self.content_opacity(elapsed) as f32*0.88).round() as u8
     }
 }
 // All thumbnail handles are registered to our own top-level host. Their
@@ -180,8 +187,16 @@ fn restore_step(valid:bool,animate:bool,final_frame_age:Option<u64>)->RestoreSte
     }else{RestoreStep::Draw}
 }
 #[derive(Clone,Copy)]
+struct MinimizeRequest{source:HWND,pid:u32}
+impl MinimizeRequest{
+    unsafe fn valid(self)->bool{
+        !self.source.is_null()&&IsIconic(self.source)!=0&&IsWindowVisible(self.source)!=0
+            &&window_pid(self.source)==Some(self.pid)&&GetAncestor(self.source,GA_ROOT)==self.source
+    }
+}
+#[derive(Clone,Copy)]
 struct Transition{window:HWND,plan:Plan,began:u64,direction:Direction,
-    restore:Option<RestoreRequest>,final_frame_at:Option<u64>}
+    restore:Option<RestoreRequest>,minimize:Option<MinimizeRequest>,final_frame_at:Option<u64>}
 thread_local!{
     static ACTIVE:Cell<Option<Transition>>=const{Cell::new(None)};
     static REGISTERED:Cell<bool>=const{Cell::new(false)};
@@ -198,25 +213,27 @@ pub(super) unsafe fn stop(){
     }
 }
 
-pub(super) unsafe fn start(plan:Plan,direction:Direction){
-    if direction==Direction::Minimize{let _=start_impl(plan,direction,None,None);}
-}
-// Only the explicit Dock click calls this. The source is already minimized;
-// do not delay native minimize or change any external window styles.
+// Both native notifications and explicit Dock clicks use this after
+// confirmation. Never delay minimize, modify another window, or acquire
+// its pixels outside the existing protected-content-aware DWM path.
 pub(super) unsafe fn start_minimize(plan:Plan,source:HWND){
-    if source_allowed(source).is_some() && start_impl(plan,Direction::Minimize,None,Some(source)){return;}
-    start(plan,Direction::Minimize);
+    let Some(pid)=window_pid(source)else{return;};
+    let req=MinimizeRequest{source,pid};
+    if !req.valid(){return;}
+    if source_allowed(source)==Some(pid)
+        &&start_impl(plan,Direction::Minimize,None,Some(req),Some(source)){return;}
+    if req.valid(){let _=start_impl(plan,Direction::Minimize,None,Some(req),None);}
 }
 pub(super) fn restoring(source:HWND)->bool{
     ACTIVE.get().and_then(|t|t.restore).is_some_and(|r|r.source==source)
 }
 pub(super) unsafe fn start_restore(plan:Plan,source:HWND)->bool{
     let Some(pid)=source_allowed(source)else{return false;};
-    start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}),None)
+    start_impl(plan,Direction::Restore,Some(RestoreRequest{source,pid,foreground:GetForegroundWindow()}),None,None)
 }
 // A separate transparent composition host is only used for synthetic
 // minimize feedback when the user already has an active GPU Dock.
-unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE)->bool{
+unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE,minimize:Option<MinimizeRequest>)->bool{
     if !gpu_surface::genie_available(){return false;}
     let r=plan.host;
     let window=CreateWindowExW(
@@ -229,7 +246,7 @@ unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE)->bool{
         DestroyWindow(window);return false;
     };
     ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction:Direction::Minimize,
-        restore:None,final_frame_at:None}));
+        restore:None,minimize,final_frame_at:None}));
     GPU_FEEDBACK.set(Some(gpu));
     if SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,
         SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{stop();return false;}
@@ -244,7 +261,7 @@ unsafe fn start_gpu_feedback(plan:Plan,class:&[u16],instance:HINSTANCE)->bool{
     if SetTimer(window,1,16,None)==0{stop();return false;}
     true
 }
-unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>,minimized_source:Option<HWND>)->bool{
+unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest>,minimize:Option<MinimizeRequest>,minimized_source:Option<HWND>)->bool{
     stop();
     let class=wide("ArctaRustGenieProxy");
     let instance=GetModuleHandleW(null());
@@ -254,7 +271,7 @@ unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest
         REGISTERED.set(true);
     }
     let thumbnail_source=restore.map(|r|r.source).or(minimized_source);
-    if thumbnail_source.is_none() && start_gpu_feedback(plan,&class,instance){return true;}
+    if thumbnail_source.is_none() && start_gpu_feedback(plan,&class,instance,minimize){return true;}
     let r=plan.host;
     // DWM draws the restore thumbnails into a regular top-level host.
     // Its region excludes the surrounding desktop and it cannot take focus.
@@ -275,7 +292,7 @@ unsafe fn start_impl(plan:Plan,direction:Direction,restore:Option<RestoreRequest
     }else if SetLayeredWindowAttributes(window,KEY,direction.opacity(0),LWA_COLORKEY|LWA_ALPHA)==0{
         DestroyWindow(window);return false;
     }
-    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction,restore,final_frame_at:None}));
+    ACTIVE.set(Some(Transition{window,plan,began:now_ms(),direction,restore,minimize,final_frame_at:None}));
     InvalidateRect(window,null(),0);
     UpdateWindow(window);
     if SetWindowPos(window,HWND_TOPMOST,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOACTIVATE|SWP_SHOWWINDOW)==0{
@@ -353,12 +370,13 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
             if let Some(t)=ACTIVE.get().filter(|t|t.window==h){
                 let elapsed=now_ms().saturating_sub(t.began);
                 if t.restore.is_some(){restore_tick(t,elapsed);}
-                else if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic{stop();}
+                else if elapsed>=DURATION_MS||!animate_ui()||!dock()||visual_profile()!=VisualProfile::Aesthetic
+                    ||t.minimize.is_some_and(|request|!request.valid()){stop();}
                 else if THUMBNAILS.with_borrow(|b|b.is_some()){
                     // No alternative content acquisition if DWM or the source becomes invalid.
                     let progress=t.direction.progress(elapsed);
                     let ok=if let Some(bands)=THUMBNAILS.take(){
-                        let ok=clip_to_bands(h,t.plan,progress)&&bands.update(t.plan,progress,255);
+                        let ok=clip_to_bands(h,t.plan,progress)&&bands.update(t.plan,progress,t.direction.content_opacity(elapsed));
                         if ok&&ACTIVE.get().is_some_and(|a|a.window==h){
                             THUMBNAILS.set(Some(bands));true
                         }else{false}
@@ -394,7 +412,9 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
                                 top:(b.top.round() as i32).clamp(0,rc.bottom),
                                 right:(b.right.ceil() as i32).clamp(0,rc.right),
                                 bottom:(b.bottom.round() as i32).clamp(0,rc.bottom)};
-                            let color=mix(rgb(65,83,108),rgb(176,194,216),i as f32/(BANDS-1) as f32);
+                            // Synthetic window silhouette only; use the
+                            // same header, body and footer palette as GPU feedback.
+                            let color=if i<3{rgb(84,116,148)}else if i>=BANDS-2{rgb(184,196,208)}else{rgb(218,225,232)};
                             solid(dc,r,color);
                         }
                     }
@@ -448,7 +468,10 @@ mod tests{
         assert_eq!(Direction::Minimize.progress(DURATION_MS),1.0);
         assert_eq!(Direction::Restore.progress(DURATION_MS),0.0);
         assert_eq!(Direction::Minimize.opacity(DURATION_MS),0);
-        assert!(Direction::Minimize.opacity(0)>Direction::Minimize.opacity(DURATION_MS/2));
+        assert_eq!(Direction::Minimize.opacity(0),Direction::Minimize.opacity(DURATION_MS/2));
+        assert_eq!(Direction::Minimize.content_opacity(DURATION_MS/2),255);
+        assert!(Direction::Minimize.content_opacity(DURATION_MS*9/10)<255);
+        assert_eq!(Direction::Minimize.content_opacity(DURATION_MS),0);
         assert_eq!(Direction::Minimize.opacity(DURATION_MS+10),0);
         for t in [0,DURATION_MS/2,DURATION_MS,DURATION_MS+10]{
             assert_eq!(Direction::Restore.opacity(t),255);

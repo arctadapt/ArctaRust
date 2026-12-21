@@ -2,18 +2,18 @@
 //! No window hooks or renderer replacement. Device creation is explicit and
 //! used only by the opt-in smoke test until a visible surface is integrated.
 #![allow(dead_code)]
-use super::genie::{Bounds, strip};
+use super::genie::{Bounds, strip, GENIE_BANDS};
 use super::visual::dock_ease;
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDevice2, IDCompositionAnimation,
 };
 use windows::core::{IUnknown, Result};
 
-pub(super) const GENIE_DURATION_MS: u64 = 480;
+pub(super) const GENIE_DURATION_MS: u64 = 500;
 pub(super) const GENIE_DURATION_SECONDS: f64 = GENIE_DURATION_MS as f64 / 1000.0;
 pub(super) const GENIE_FRAMES: usize = 32;
 const FRAMES: usize = GENIE_FRAMES;
-const BANDS: usize = 24;
+const BANDS: usize = GENIE_BANDS;
 
 #[derive(Clone, Copy, Debug)]
 struct Segment { time: f64, value: f32, slope: f32 }
@@ -35,7 +35,7 @@ pub(super) struct BandTrack { pub x: Vec<f32>, pub y: Vec<f32>, pub width: Vec<f
 /// Shared normalized timeline for the diagnostic GPU renderer and the live DWM fallback.
 pub(super) fn genie_progress(t: f32, reverse: bool) -> f32 {
     let t=t.clamp(0.0,1.0);
-    let p=0.35*dock_ease(t)+0.65*super::ease(t);
+    let p=0.45*t+0.55*dock_ease(t);
     if reverse {1.0-p} else {p}
 }
 

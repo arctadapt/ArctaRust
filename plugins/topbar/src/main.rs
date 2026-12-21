@@ -2585,25 +2585,26 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
-/// Compute geometry only for a foreground window with a visible primary Dock.
+/// Compute geometry for a visible, non-minimized window on the primary
+/// Dock monitor. WinEvent may arrive after focus has already moved away.
 /// Native minimize/restore always happens independently of this feedback.
 unsafe fn dock_transition_plan(w:HWND)->Option<genie_overlay::Plan>{
     let bar=BAR.load(Relaxed) as HWND;
     if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui()
         ||bar.is_null()||IsWindowVisible(bar)==0||IsWindow(w)==0
-        ||GetForegroundWindow()!=w||IsIconic(w)!=0||IsWindowVisible(w)==0{return None;}
+        ||IsIconic(w)!=0||IsWindowVisible(w)==0{return None;}
     let mon=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
     if mon.is_null()||mon!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return None;}
-    let mut src:RECT=zeroed();
+    let src=frame(w);
     let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
-    if GetWindowRect(w,&mut src)==0{return None;}
     min_rect(&mut target,bar);
     genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
 }
 
-// Reuse existing WinEvent notifications for minimize actions initiated by
-// the native title bar or app. Only one recent foreground geometry is kept;
-// no window content, extra hooks, or changes to the native minimize state.
+// Native notifications are asynchronous: the next foreground event can
+// precede MINIMIZESTART and the target can take multiple ticks to become
+// iconic. Keep a bounded recent history and confirm without intercepting
+// the native operation. No new hook or content capture is involved.
 #[derive(Clone,Copy)]
 struct NativeMinFeedback{
     hwnd:HWND,
@@ -2611,75 +2612,128 @@ struct NativeMinFeedback{
     plan:genie_overlay::Plan,
     at:u64,
 }
-thread_local!{
-    static LAST_MIN_GEOMETRY:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
-    static PENDING_NATIVE_MIN:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
-    static EXPLICIT_MIN:Cell<Option<(HWND,u32,u64)>>=const{Cell::new(None)};
-}
+const MIN_GEOMETRY_SLOTS:usize=4;
 const MIN_GEOMETRY_TTL:u64=1600;
-const MIN_EVENT_TTL:u64=250;
-const EXPLICIT_MIN_TTL:u64=800;
+const MIN_EVENT_TTL:u64=500;
+const MIN_DEDUP_TTL:u64=800;
+const NATIVE_MIN_TIMER:usize=9;
+thread_local!{
+    static RECENT_MIN_GEOMETRY:Cell<[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS]>=const{Cell::new([None;MIN_GEOMETRY_SLOTS])};
+    static PENDING_NATIVE_MIN:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
+    static RECENT_HANDLED_MIN:Cell<Option<(HWND,u32,u64)>>=const{Cell::new(None)};
+}
 unsafe fn window_pid(w:HWND)->Option<u32>{
     let mut pid=0;
     (GetWindowThreadProcessId(w,&mut pid)!=0&&pid!=0).then_some(pid)
 }
 fn recent_min_match(w:HWND,pid:u32,now:u64,entry:Option<(HWND,u32,u64)>)->bool{
-    entry.is_some_and(|(h,p,at)|h==w&&p==pid&&now.saturating_sub(at)<=EXPLICIT_MIN_TTL)
+    entry.is_some_and(|(h,p,at)|h==w&&p==pid&&now.saturating_sub(at)<=MIN_DEDUP_TTL)
+}
+fn remember_recent_min(old:[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS],next:NativeMinFeedback)->[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS]{
+    let mut result=[None;MIN_GEOMETRY_SLOTS];
+    result[0]=Some(next);
+    let mut i=1;
+    for event in old.into_iter().flatten(){
+        if event.hwnd==next.hwnd||next.at.saturating_sub(event.at)>MIN_GEOMETRY_TTL{continue;}
+        if i==result.len(){break;}
+        result[i]=Some(event);i+=1;
+    }
+    result
+}
+fn cached_min_plan(recent:[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS],w:HWND,pid:u32,now:u64)->Option<genie_overlay::Plan>{
+    recent.into_iter().flatten().find(|e|e.hwnd==w&&e.pid==pid&&now.saturating_sub(e.at)<=MIN_GEOMETRY_TTL).map(|e|e.plan)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum NativeMinDecision{Discard,Wait,Animate}
+fn native_min_decision(valid:bool,iconic:bool,age:u64)->NativeMinDecision{
+    if !valid||age>MIN_EVENT_TTL{NativeMinDecision::Discard}
+    else if iconic{NativeMinDecision::Animate}
+    else{NativeMinDecision::Wait}
+}
+fn primary_min_button(w:HWND)->bool{
+    !w.is_null()&&BTNS.with_borrow(|b|b.iter().take(PRIMARY_N.get()).any(|b|b.wins.contains(&w)))
 }
 unsafe fn remember_min_geometry(){
-    // Do not scan buttons or query foreground geometry when the feature
-    // cannot run. Drop stale geometry when changing the render profile.
+    // Skip the geometry work when disabled. Retain recent windows as focus
+    // changes instead of replacing the only cached source prematurely.
     if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui(){
-        LAST_MIN_GEOMETRY.set(None);
+        RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
         return;
     }
     let bar=BAR.load(Relaxed) as HWND;
     if bar.is_null()||IsWindowVisible(bar)==0||FULLSCREEN.load(Relaxed){
-        LAST_MIN_GEOMETRY.set(None);
+        RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
         return;
     }
     let w=GetForegroundWindow();
-    // Only ordinary windows already represented by the primary Dock.
-    if w.is_null()||!BTNS.with_borrow(|b|b.iter().take(PRIMARY_N.get()).any(|b|b.wins.contains(&w))){return;}
+    if !primary_min_button(w){return;}
     if let (Some(pid),Some(plan))=(window_pid(w),dock_transition_plan(w)){
-        LAST_MIN_GEOMETRY.set(Some(NativeMinFeedback{hwnd:w,pid,plan,at:now_ms()}));
+        let entry=NativeMinFeedback{hwnd:w,pid,plan,at:now_ms()};
+        RECENT_MIN_GEOMETRY.set(remember_recent_min(RECENT_MIN_GEOMETRY.get(),entry));
     }
 }
 unsafe fn native_min_started(w:HWND){
+    if !primary_min_button(w){return;}
+    let bar=BAR.load(Relaxed) as HWND;
+    if bar.is_null(){return;}
+    let monitor=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if monitor.is_null()||monitor!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return;}
     let Some(pid)=window_pid(w)else{return;};
     let now=now_ms();
-    if recent_min_match(w,pid,now,EXPLICIT_MIN.get()){return;}
-    // If delivered while still visible, use exact current geometry.
-    let plan=dock_transition_plan(w).or_else(||{
-        let cached=LAST_MIN_GEOMETRY.get()?;
-        (cached.hwnd==w&&cached.pid==pid&&now.saturating_sub(cached.at)<=MIN_GEOMETRY_TTL).then_some(cached.plan)
-    });
+    if recent_min_match(w,pid,now,RECENT_HANDLED_MIN.get()){return;}
+    // Use the live frame even if focus moved, then recent geometry, and
+    // finally WINDOWPLACEMENT when the notification arrived after minimize.
+    let plan=dock_transition_plan(w)
+        .or_else(||cached_min_plan(RECENT_MIN_GEOMETRY.get(),w,pid,now))
+        .or_else(||dock_restore_plan(w));
     if let Some(plan)=plan{
-        LAST_MIN_GEOMETRY.set(None);
         PENDING_NATIVE_MIN.set(Some(NativeMinFeedback{hwnd:w,pid,plan,at:now}));
+        flush_native_min();
     }
 }
 unsafe fn flush_native_min(){
-    let Some(event)=PENDING_NATIVE_MIN.replace(None)else{return;};
-    let now=now_ms();
     let bar=BAR.load(Relaxed) as HWND;
-    if now.saturating_sub(event.at)>MIN_EVENT_TTL||!dock()||!animate_ui()
-        ||visual_profile()!=VisualProfile::Aesthetic||bar.is_null()||IsWindowVisible(bar)==0
-        ||window_pid(event.hwnd)!=Some(event.pid)
-        ||recent_min_match(event.hwnd,event.pid,now,EXPLICIT_MIN.get()){return;}
-    // Never initiate or delay native minimization from a notification.
-    if IsIconic(event.hwnd)!=0{
-        genie_overlay::start(event.plan,genie_overlay::Direction::Minimize);
+    let Some(event)=PENDING_NATIVE_MIN.get()else{
+        if !bar.is_null(){KillTimer(bar,NATIVE_MIN_TIMER);}
+        return;
+    };
+    let now=now_ms();
+    let valid=dock()&&animate_ui()&&visual_profile()==VisualProfile::Aesthetic
+        &&!bar.is_null()&&IsWindowVisible(bar)!=0&&window_pid(event.hwnd)==Some(event.pid)
+        &&!recent_min_match(event.hwnd,event.pid,now,RECENT_HANDLED_MIN.get());
+    match native_min_decision(valid,valid&&IsIconic(event.hwnd)!=0,now.saturating_sub(event.at)){
+        NativeMinDecision::Wait=>{
+            // A private, bounded retry timer. Do not delay or initiate
+            // minimize; wait only for Windows to confirm the state.
+            if SetTimer(bar,NATIVE_MIN_TIMER,25,None)==0{PENDING_NATIVE_MIN.set(None);}
+        }
+        decision=>{
+            PENDING_NATIVE_MIN.set(None);
+            if !bar.is_null(){KillTimer(bar,NATIVE_MIN_TIMER);}
+            if decision==NativeMinDecision::Animate{
+                // Use the same protected-content-aware renderer as a Dock
+                // click rather than always drawing a synthetic placeholder.
+                RECENT_HANDLED_MIN.set(Some((event.hwnd,event.pid,now)));
+                genie_overlay::start_minimize(event.plan,event.hwnd);
+            }
+        }
     }
 }
 fn clear_min_feedback(){
-    LAST_MIN_GEOMETRY.set(None);
+    RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
     PENDING_NATIVE_MIN.set(None);
-    EXPLICIT_MIN.set(None);
+    RECENT_HANDLED_MIN.set(None);
+    let bar=BAR.load(Relaxed) as HWND;
+    if !bar.is_null(){unsafe{KillTimer(bar,NATIVE_MIN_TIMER);}}
 }
 #[cfg(test)]
 mod native_min_feedback_tests{
     use super::*;
+    fn entry(w:usize,pid:u32,at:u64)->NativeMinFeedback{
+        let plan=genie_overlay::plan(RECT{left:25,top:50,right:450,bottom:330},
+            RECT{left:480,top:650,right:520,bottom:690},800,700).unwrap();
+        NativeMinFeedback{hwnd:w as HWND,pid,at,plan}
+    }
     #[test]
     fn explicit_minimize_events_are_deduplicated_by_handle_pid_and_age(){
         let w=1usize as HWND;
@@ -2688,15 +2742,45 @@ mod native_min_feedback_tests{
         assert!(recent_min_match(w,123,150,entry));
         assert!(!recent_min_match(w,124,150,entry));
         assert!(!recent_min_match(other,123,150,entry));
-        assert!(!recent_min_match(w,123,100+EXPLICIT_MIN_TTL+1,entry));
+        assert!(!recent_min_match(w,123,100+MIN_DEDUP_TTL+1,entry));
+    }
+    #[test]
+    fn next_foreground_can_arrive_before_previous_minimize_event(){
+        let a=entry(1,11,1000);
+        let b=entry(2,22,1010);
+        let recent=remember_recent_min([None;MIN_GEOMETRY_SLOTS],a);
+        let recent=remember_recent_min(recent,b);
+        assert!(cached_min_plan(recent,a.hwnd,11,1025).is_some());
+        assert!(cached_min_plan(recent,b.hwnd,22,1025).is_some());
+        assert!(cached_min_plan(recent,a.hwnd,99,1025).is_none());
+        assert!(cached_min_plan(recent,a.hwnd,11,1000+MIN_GEOMETRY_TTL+1).is_none());
+    }
+    #[test]
+    fn bounded_cache_replaces_duplicate_windows_and_expires_old_entries(){
+        let mut recent=[None;MIN_GEOMETRY_SLOTS];
+        for i in 1..=6{recent=remember_recent_min(recent,entry(i,i as u32,1000+i as u64));}
+        assert!(cached_min_plan(recent,1usize as HWND,1,1010).is_none());
+        assert!(cached_min_plan(recent,6usize as HWND,6,1010).is_some());
+        recent=remember_recent_min(recent,entry(6,60,1020));
+        assert_eq!(recent.into_iter().flatten().filter(|e|e.hwnd==6usize as HWND).count(),1);
+        assert!(cached_min_plan(recent,6usize as HWND,6,1021).is_none());
+        recent=remember_recent_min(recent,entry(7,7,3000));
+        assert_eq!(recent.into_iter().flatten().count(),1);
+    }
+    #[test]
+    fn delayed_native_confirmation_waits_with_a_deadline(){
+        assert_eq!(native_min_decision(true,false,30),NativeMinDecision::Wait);
+        assert_eq!(native_min_decision(true,false,250),NativeMinDecision::Wait);
+        assert_eq!(native_min_decision(true,true,300),NativeMinDecision::Animate);
+        assert_eq!(native_min_decision(true,true,MIN_EVENT_TTL+1),NativeMinDecision::Discard);
+        assert_eq!(native_min_decision(false,true,30),NativeMinDecision::Discard);
     }
 }
 
 unsafe fn minimize(w:HWND){
     genie_overlay::stop();
-    PENDING_NATIVE_MIN.set(None);
-    LAST_MIN_GEOMETRY.set(None);
-    EXPLICIT_MIN.set(window_pid(w).map(|pid|(w,pid,now_ms())));
+    clear_min_feedback();
+    RECENT_HANDLED_MIN.set(window_pid(w).map(|pid|(w,pid,now_ms())));
     let plan=dock_transition_plan(w);
     note_minimize(w);
     ShowWindow(w,SW_MINIMIZE);
@@ -2904,11 +2988,17 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
             true
         }
         0x0016 => { // EVENT_SYSTEM_MINIMIZESTART: existing notification, not a new hook
-            if known(){native_min_started(w);}
+            native_min_started(w);
             true
         }
         0x0017 => { // EVENT_SYSTEM_MINIMIZEEND: discard any stale candidate for this window
-            if PENDING_NATIVE_MIN.get().is_some_and(|p|p.hwnd==w){PENDING_NATIVE_MIN.set(None);}
+            if PENDING_NATIVE_MIN.get().is_some_and(|p|p.hwnd==w){
+                PENDING_NATIVE_MIN.set(None);
+                KillTimer(bar,NATIVE_MIN_TIMER);
+            }
+            if RECENT_HANDLED_MIN.get().is_some_and(|(source,_,_)|source==w){
+                RECENT_HANDLED_MIN.set(None);
+            }
             true
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
@@ -4610,6 +4700,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
+        WM_TIMER if wp == NATIVE_MIN_TIMER => flush_native_min(),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
