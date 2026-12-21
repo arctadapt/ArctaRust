@@ -170,6 +170,21 @@ The static inspection found no explicit execution-level resource in the earlier 
 
 The earlier CI and artifact hashes apply to revision `7179cd3` only. This change requires a fresh exact-revision Windows build, embedded-manifest verification, test and dependency audit, new hashes and separate binary/security review. No signing, distribution, installer approval, feature expansion or runtime approval is implied.
 
+## December 21 — manifest-hardened candidate verification
+
+Exact revision `9361e0944a056b1ef378ad074212af1b7b4db69c` passed [QA run 50784586206](https://github.com/arctadapt/ArctaRust/actions/runs/50784586206). Both jobs completed successfully, including the manifest extraction check before the unsupported-argument smoke test. Logs report 422 tests passed, zero failed, 18 ignored (23 result groups); topbar reports 145 passed and seven ignored. Both shipped dependency lockfile advisory scans passed (124 workspace and 94 separate Rust Search dependencies); warnings about yanked crate versions occurred during the audit-tool bootstrap, not the shipped lockfile scan results.
+
+| Artifact | Archive SHA-256 | Executable SHA-256 |
+| --- | --- | --- |
+| Restricted preview ID 17431421063 | `41c11b1baf67600f432bea38e50560cc2071e6e63425ea5147d6de031ae04f6f` | `aa499309dc72572e19911cc2c9942add77250078fdf0903d5941be77c043dcb9` |
+| Unverified installer ID 17431605791 | `a535a035d51dfc9b457cb84816463daaa737a4da6eed83f1f8b81fc2aab5d916` | `3766d52dd3e956c1224a3ae5e3b523f518a15a80098c9d5a5a33b003abf6a64c` |
+
+Local static inspection downloaded both exact artifacts, matched archive and executable hashes with CI and checksum sidecars, and verified ZIP contents and CRCs. The preview contains the three expected files (304,128-byte executable, checksum sidecar, review note identifying the exact revision); the installer contains the two expected files (12,833,792-byte executable and checksum sidecar). Both binaries are x86-64 PE32+, have no writable-executable PE sections, and have empty PE certificate directories (no embedded signing certificate). The preview has no unmapped trailing bytes. 
+
+The preview resource directory now contains exactly one manifest (RT_MANIFEST type 24, ID 1, language 1033). XML inspection independently confirmed `asInvoker` and `uiAccess=false`. The installer still declares `requireAdministrator` and `uiAccess=false`; it is not a non-elevated test vehicle. The manifest and artifact verification do not establish process-token behavior, binary authenticity, malware absence or safe runtime behavior.
+
+**Decision:** exact-revision CI and static hash/manifest verification passed. No executable was launched in this local inspection; no antivirus results, independent security assessment, approved disposable Windows environment or physical GPU testing have been recorded. The installer remains blocked from distribution. The remaining next gate is independent security review and an approved isolated Windows runtime evaluation of the restricted preview, not another visual feature batch. Any further build-related source change requires new exact-revision results.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
