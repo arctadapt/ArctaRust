@@ -185,6 +185,41 @@ The preview resource directory now contains exactly one manifest (RT_MANIFEST ty
 
 **Decision:** exact-revision CI and static hash/manifest verification passed. No executable was launched in this local inspection; no antivirus results, independent security assessment, approved disposable Windows environment or physical GPU testing have been recorded. The installer remains blocked from distribution. The remaining next gate is independent security review and an approved isolated Windows runtime evaluation of the restricted preview, not another visual feature batch. Any further build-related source change requires new exact-revision results.
 
+## December 21 — extended diagnostics and manual QA handoff
+
+The baseline full QA run [50792460718](https://github.com/arctadapt/ArctaRust/actions/runs/50792460718) for documentation revision `2427540` completed successfully: 422 passed, zero failed, and 18 ignored; the embedded preview manifest and both dependency audits passed. The manifest-hardened runtime source and earlier exact artifact hashes remain those recorded above for `9361e09`.
+
+Extended diagnostic workflow [.github/workflows/extended-diagnostics.yml](../.github/workflows/extended-diagnostics.yml) explicitly selects only five reviewed ignored tests, runs on disposable hosted Windows runners, creates dedicated synthetic fixtures under runner temporary storage, checks exact test counts and required output, and does not activate the shell or Rust Search service. It does not run the registry mutation, interactive compositor or live machine enumeration tests.
+
+Initial run [50793158882](https://github.com/arctadapt/ArctaRust/actions/runs/50793158882) passed both Rust Search benchmarks but failed the ZIP comparison: Windows PowerShell loaded an incompatible PowerShell 7 archive module. Native tar and the project's unpacker succeeded. Fix `cc2031652c4900cede06695a0bd5f31d4aeccb1a` selects the CI PowerShell executable explicitly for the test, passes literal paths as child-process environment data, treats archive extraction errors as failures, and adds an actual compression round-trip assertion. No production copy, ZIP, search or shell behavior was changed. The rerun [50793638332](https://github.com/arctadapt/ArctaRust/actions/runs/50793638332) passed both jobs and all five explicitly selected diagnostics:
+
+| Diagnostic | Observed result |
+| --- | --- |
+| ZIP interoperability | Four synthetic files compared byte-for-byte across Windows tar, PowerShell Expand-Archive and ArctaRust; zero mismatches |
+| Compression round trip | Source text (3,114,060 B), system DLL sample (857,856 B) and synthetic noise (2,097,152 B) each round-tripped exactly |
+| Temporary-directory copy | 5,000 small files and a 1 GiB generated file; both independent 1 GiB copies matched original SHA-256 |
+| Search query | 1,499,999 synthetic indexed entries; expected 11,111 hits; 17.84 ms on rerun, 29.91 ms on first run |
+| Index snapshot | Reported 53 MB; write 19.86 ms and load/validate 16.77 ms on rerun; first run 44.45 ms and 33.26 ms respectively |
+
+Performance caveat: the copy diagnostic reported IFileOperation versus ArctaRust 7.82 s vs 0.58 s for small files, but 0.32 s vs 8.52 s for the 1 GiB file. This is a single hosted-runner comparison with fixed execution order and uncontrolled cache/storage behavior. The current fast-copy implementation uses non-buffered copying for files at least 256 MiB; investigate the large-file slowdown with repeated buffered/non-buffered measurements on disposable data rather than assuming causation or changing production behavior without evidence. Compression results also varied by input (source text and DLL were slower than the comparison library; synthetic noise was faster). No general performance superiority claim follows. These are diagnostic measurements, not real-shell FPS or hardware GPU measurements.
+
+As of recording, the latest full QA run [50793638245](https://github.com/arctadapt/ArctaRust/actions/runs/50793638245) for the test-only revision `cc20316` had passed RustSec and was still building; consult its actual final conclusion rather than assume it passed. Evidence from the previous approved-to-review artifact does not transfer its exact binary digest to a newly built artifact.
+
+### Remaining manual checks (do not run an unverified installer on a personal system)
+
+Before any executable evaluation: independent qualified review of the actual candidate binary, approved antivirus scan, verify matching archive and executable SHA-256, establish a disposable non-elevated Windows test environment with a restorable snapshot and no personal data/credentials. The restricted preview is the only initial visual evaluation scope after those gates are met; the inherited privileged installer requires separate review and recovery protocol.
+
+| Manual area | Acceptance evidence |
+| --- | --- |
+| Restricted preview | Open/close normally, exercise three visual profiles, hover, resize, GPU/GDI fallback and verify private preview process exits with no unexpected child processes or system changes |
+| Genie handoff (full shell only after separate approval) | Repeat minimization/restoration of normal, maximized and borderless windows; no premature app reveal, duplicate restore, stuck overlay, or failure of native restore when motion is disabled |
+| Menu strip/Dock | Normal maximized windows remain usable; fullscreen/borderless and Alt+Tab hide the relevant strip and Dock without a loop; exit fullscreen restores layout |
+| Monitor and DPI | Test different scaling levels, multi-monitor placement, light/dark, narrow windows, move between monitors, and reduced motion; screenshots or short recordings of any mismatch |
+| GPU/performance | Native GPU tests require interactive Windows and hardware GPU. Equal-duration idle and interaction samples; record CPU, private working set, GPU engine use, frame timing and handles for each profile. Repeat on equivalent hardware and workload before comparing with another shell |
+| Shell recovery (separate approved VM protocol) | Normal exit, crash recovery, restart Explorer, install/uninstall/rollback, failed initialization, taskbar/work-area restoration; never use real personal data. Transactional test logs and restored snapshot required |
+
+Thirteen previously ignored tests remain outside this bounded CI diagnostic run: seven native GPU/compositor smoke tests, one live shell context-menu test, four live display/network/system enumeration diagnostics (informational, not assertion-based; do not publish personal network/system details), and one real registry mutation test that must be restricted to a reviewed disposable Windows VM. Do not run all ignored tests indiscriminately. The inherited installer, code signing and fork-specific update trust remain separate unresolved production gates. No release or daily-driver installation is authorized.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
