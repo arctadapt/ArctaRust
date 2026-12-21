@@ -18,7 +18,7 @@ The immediate milestone is a limited, isolated Windows evaluation, not a public 
 
 | Gate | Required evidence | Current evidence |
 | --- | --- | --- |
-| Exact candidate CI | Windows build, unit tests and both RustSec audits pass | Integration commit 101ee23 passed run 50172646418; newer source requires its own run |
+| Exact candidate CI | Windows build, unit tests and both RustSec audits pass | Code revision `7179cd3` passed [run 50252741891](https://github.com/arctadapt/ArctaRust/actions/runs/50252741891); later source changes require a new run |
 | Binary review | Candidate archive and executable digests match; independent security scan and alert review | Not recorded |
 | Safe test scope | Reviewed non-elevated UI preview with no installation, persistence, service changes, shell replacement or taskbar hiding; alternatively a separately reviewed isolated-system test protocol | Not established |
 | Recovery | Disposable Windows environment with restorable snapshot, no personal data, and verified exit/restoration | Not recorded |
@@ -100,7 +100,7 @@ The current QA workflow intentionally labels candidates SECURITY UNVERIFIED, use
 
 ## December 18 — UI stabilization candidate
 
-Freeze UI feature development at code revision `7179cd366a1d3a55f9a322fa570760c349f3413f` pending [QA run 50252741891](https://github.com/arctadapt/ArctaRust/actions/runs/50252741891). This documentation-only update does not qualify a different artifact or promote the branch. Earlier run 50249165881 failed on the squircle test's comparison syntax; commit 898483f corrected that syntax. At the time of recording, the later build and test results are pending. Do not substitute earlier passing builds for this candidate.
+Freeze UI feature development at code revision `7179cd366a1d3a55f9a322fa570760c349f3413f` pending [QA run 50252741891](https://github.com/arctadapt/ArctaRust/actions/runs/50252741891). This documentation-only update does not qualify a different artifact or promote the branch. Earlier run 50249165881 failed on the squircle test's comparison syntax; commit 898483f corrected that syntax. The exact code revision passed build, unit tests and both RustSec audits in run 50252741891. Do not substitute earlier passing builds for this candidate.
 
 ### UI acceptance matrix
 
@@ -128,6 +128,17 @@ All rows are unverified on interactive Windows. Execute only after the private-a
 ### Exit decision
 
 The next action after candidate CI is an independent binary/security review and an approved isolated visual test, not a new feature batch. Any new source fix needs its own exact-revision QA run. No production release, installer approval, updater activation or merge to the default branch is implied.
+
+
+### December 21 — candidate CI evidence
+
+- Exact code revision: `7179cd366a1d3a55f9a322fa570760c349f3413f`; [QA run 50252741891](https://github.com/arctadapt/ArctaRust/actions/runs/50252741891) completed successfully. Windows build, workspace and Rust Search tests, restricted preview compile/build and unsupported-argument rejection all passed.
+- The test logs report 422 passed, zero failed and 18 ignored across 23 test-result groups (including 145 passed and 7 ignored in topbar). The restore handoff, fullscreen policy and benchmark scheduling-lateness unit tests passed. Ignored runtime tests remain unexecuted; these results do not establish animation appearance or timing on physical hardware.
+- Both shipped lockfile advisory scans passed (124 workspace and 94 Rust Search dependencies). The audit tool bootstrap itself emitted yanked-version warnings for its locked serde family and pin-project-lite. This is distinct from the two shipped lockfile scan results; the audit tool's own dependency trust still requires review.
+- The isolated preview artifact metadata identifies artifact ID 17208185907, the exact candidate head SHA and archive SHA-256 `fceb7ef1f5f0c8313ccd8d853f8789a6e71a9855763d63eaa76885cebcad8e1c`. The build log records preview executable SHA-256 `0b273df820fa3e68d1654fb610b0dcf44b7787112ddb835081ba9b6927fb3c62`.
+- The build log records installer executable SHA-256 `57e92f085ab3c8381ad88b8660639f0c0cc045b5859b8926a4f2a2465536302e` and installer archive SHA-256 `6aff1dbf64d745f2937327445e326abc35c0af6dabf442571ff0cce1a896b98b`. The installer upload was recorded in CI but was not present in the returned artifact listing at review time. No archive bytes or executable bytes were independently downloaded, hashed, scanned or executed.
+- Earlier runs 50252193554 and 50252455248 also completed successfully, but are not substitutes for the exact-revision evidence.
+- **Decision:** CI gate satisfied for this code revision only. Binary/security review, environment/recovery approval, live UI tests and measured performance remain open. Do not promote, publish or install this candidate on a personal system. No new feature work is authorized by this evidence update.
 
 ## Known open items
 
