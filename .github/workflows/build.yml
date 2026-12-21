@@ -92,6 +92,46 @@ jobs:
             'For independent security review only. Not approved for installation or distribution.'
           ) | Set-Content -LiteralPath alpha-review/REVIEW.txt -Encoding utf8
           Write-Output "Preview executable SHA-256: $hash"
+      - name: Verify embedded preview execution level
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $mt = Get-ChildItem -LiteralPath $sdkBin -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64/mt.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $mt) { throw 'Windows SDK manifest tool not found' }
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $manifestPath = Join-Path $env:RUNNER_TEMP ('preview-' + [guid]::NewGuid().ToString() + '.manifest')
+          try {
+            & $mt -nologo "-inputresource:$exe;#1" "-out:$manifestPath"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+              throw 'Preview manifest extraction failed'
+            }
+            $xml = [System.Xml.XmlDocument]::new()
+            $xml.XmlResolver = $null
+            $settings = [System.Xml.XmlReaderSettings]::new()
+            $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+            $settings.XmlResolver = $null
+            $reader = [System.Xml.XmlReader]::Create($manifestPath, $settings)
+            try { $xml.Load($reader) } finally { $reader.Dispose() }
+            $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+            $ns.AddNamespace('a', 'urn:schemas-microsoft-com:asm.v1')
+            $ns.AddNamespace('t', 'urn:schemas-microsoft-com:asm.v3')
+            $all = $xml.SelectNodes("//*[local-name()='requestedExecutionLevel']")
+            $level = $xml.SelectSingleNode('/a:assembly/t:trustInfo/t:security/t:requestedPrivileges/t:requestedExecutionLevel', $ns)
+            if ($all.Count -ne 1 -or $null -eq $level -or
+                $level.GetAttribute('level') -cne 'asInvoker' -or
+                $level.GetAttribute('uiAccess') -cne 'false') {
+              throw 'Preview must embed exactly one asInvoker execution level with uiAccess=false'
+            }
+            Write-Output 'Embedded preview manifest verified: asInvoker, uiAccess=false'
+          } finally {
+            Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+          }
       - name: Verify preview rejects unsupported arguments
         shell: pwsh
         run: |

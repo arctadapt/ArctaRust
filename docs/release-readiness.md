@@ -164,6 +164,12 @@ Hash equality establishes artifact integrity against recorded CI metadata only. 
 - Once the applicable review and environment gates are met, document observed synthetic preview rendering, profile changes, resizing, hover animation, GPU-to-GDI fallback and normal window exit. The restricted preview cannot validate live Genie restore, fullscreen shell integration, or actual physical-GPU performance.
 - Keep the installer outside this evaluation. An explicit non-elevated manifest and signing policy should be reviewed before distribution; any source/build change creates a new candidate requiring its own CI, hashes and review.
 
+## December 21 — preview-only manifest hardening
+
+The static inspection found no explicit execution-level resource in the earlier preview. A new source candidate adds an isolated preview resource script and manifest declaring `asInvoker` and `uiAccess=false`, while retaining the ordinary topbar resource path and leaving the installer unchanged. CI now extracts resource #1 using the Windows SDK Manifest Tool and checks the exact namespaced execution-level element and attributes before the unsupported-argument smoke test or artifact upload. The manifest does not prevent the preview from inheriting an elevated parent token; only a non-elevated isolated runtime test can establish the observed execution context.
+
+The earlier CI and artifact hashes apply to revision `7179cd3` only. This change requires a fresh exact-revision Windows build, embedded-manifest verification, test and dependency audit, new hashes and separate binary/security review. No signing, distribution, installer approval, feature expansion or runtime approval is implied.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
