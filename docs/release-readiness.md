@@ -140,6 +140,30 @@ The next action after candidate CI is an independent binary/security review and 
 - Earlier runs 50252193554 and 50252455248 also completed successfully, but are not substitutes for the exact-revision evidence.
 - **Decision:** CI gate satisfied for this code revision only. Binary/security review, environment/recovery approval, live UI tests and measured performance remain open. Do not promote, publish or install this candidate on a personal system. No new feature work is authorized by this evidence update.
 
+## December 21 — restricted preview static artifact review
+
+Scope: preliminary local static inspection (not an independent security certification) of artifact 17208185907 from run 50252741891, code revision `7179cd366a1d3a55f9a322fa570760c349f3413f`. The installer was not downloaded, and neither executable was launched.
+
+| Check | Result |
+| --- | --- |
+| ZIP download and SHA-256 | Matched CI and artifact metadata: `fceb7ef1f5f0c8313ccd8d853f8789a6e71a9855763d63eaa76885cebcad8e1c` |
+| ZIP structure and CRC | Exactly three expected regular entries: 303,616-byte preview executable, checksum sidecar, REVIEW.txt; CRC check returned no errors |
+| Executable SHA-256 | Matched CI and sidecar: `0b273df820fa3e68d1654fb610b0dcf44b7787112ddb835081ba9b6927fb3c62` |
+| PE format and sections | x86-64 Windows GUI PE32+, seven sections, no writable-executable section and no trailing bytes after section data |
+| PE flags | Dynamic base, high-entropy VA and NX compatibility indicated; these flags alone do not establish runtime exploit resistance |
+| Signing / elevation manifest | Empty PE certificate directory and no embedded RT_MANIFEST resource (icon and group-icon resources only). No signed publisher identity or explicit asInvoker manifest established; do not treat ordinary startup as verified non-elevated behavior |
+| Imported APIs | Windows GUI, graphics/composition and general runtime imports; no direct imports identified for service creation, registry modification, process injection, process launching, shell hooks or network clients. Dynamic library loading, symbol lookup and file APIs are present, so the import table cannot prove absence of behavior |
+| Preview entry point | Source review at exact revision: feature-gated entry accepts only default scene or --plain and calls the private presenter harness; normal shell startup and diagnostic benchmark CLI are separate. The harness creates its own window, renders synthetic tiles, contains GPU fallback and closes its own window and timers. This is a source-level reading, not proof of actual runtime behavior |
+
+Hash equality establishes artifact integrity against recorded CI metadata only. The local static inspection did not scan for malware (no antivirus CLI was available), validate signatures with a trusted publisher certificate, exercise dynamic loading, or observe Windows file/registry/network/child-process behavior. No Windows VM was available in this review environment. No installer, preview or release approval follows.
+
+### Required next review evidence
+
+- An independent qualified reviewer must verify exact archive and executable digests, source/build provenance, publisher identity and dependencies, and perform an approved security scan without disclosing the binary to an unapproved third party.
+- Establish a non-elevated disposable Windows evaluation environment with a clean snapshot, no personal data or credentials, and reviewed monitoring for file, registry, network and child-process activity. Record exit status and restoration. Do not use a personal system for this candidate.
+- Once the applicable review and environment gates are met, document observed synthetic preview rendering, profile changes, resizing, hover animation, GPU-to-GDI fallback and normal window exit. The restricted preview cannot validate live Genie restore, fullscreen shell integration, or actual physical-GPU performance.
+- Keep the installer outside this evaluation. An explicit non-elevated manifest and signing policy should be reviewed before distribution; any source/build change creates a new candidate requiring its own CI, hashes and review.
+
 ## Known open items
 
 - The legacy publishing stubs are isolated; the new CI guard must pass on the exact candidate commit. A separate fork-specific pipeline, installer identity and trust policy still need review. No publishing or updater activation is authorized.
