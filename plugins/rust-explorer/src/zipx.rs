@@ -1567,6 +1567,7 @@ mod tests {
             let t = std::time::Instant::now();
             let mut back = vec![];
             inflate(&ours[..], &mut back, &mut |_| true).unwrap();
+            assert!(back == data, "compression benchmark round trip failed for {name}");
             println!("BENCH {name} {} B: ours {} B in {:?} (inflate {:?}), zip crate {} B in {:?}", data.len(), ours.len(), t_ours, t.elapsed(), theirs, t_theirs);
         }
     }

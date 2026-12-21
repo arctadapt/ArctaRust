@@ -40,10 +40,12 @@ jobs:
             [IO.File]::WriteAllBytes((Join-Path $fixture 'nested/payload.bin'), $data)
             [IO.File]::WriteAllText((Join-Path $fixture 'nested/name with spaces.txt'), 'Another fixture')
             $env:RX_LIVE = $fixture
+            $env:RX_POWERSHELL = (Get-Process -Id $PID).Path
             Invoke-ExactTest 'jobs::tests::live_zip' 'LIVE compared 4 files x 3 unpackers, 0 mismatches'
             Invoke-ExactTest 'zipx::tests::bench' 'BENCH noise'
           } finally {
             Remove-Item Env:RX_LIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:RX_POWERSHELL -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
           }
       - name: Temporary-directory file copy benchmark
