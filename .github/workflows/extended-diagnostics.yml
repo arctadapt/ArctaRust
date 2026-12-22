@@ -1,0 +1,107 @@
+name: ArctaRust bounded QA diagnostics
+on:
+  push:
+    branches: [next-gen-ui]
+    paths:
+      - '.github/workflows/extended-diagnostics.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  explorer-fixtures:
+    name: Explorer synthetic ZIP and copy diagnostics
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: ZIP compatibility and compression diagnostics
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-ExactTest([string]$Test, [string]$Evidence) {
+            $lines = cargo test --locked --release -p rust-explorer --bin rust-explorer $Test -- --ignored --exact --nocapture 2>&1
+            $code = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Output $_ }
+            $output = $lines -join "`n"
+            if ($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or $output -notmatch $Evidence) {
+              throw "Missing or failed exact diagnostic: $Test"
+            }
+          }
+          $fixture = Join-Path $env:RUNNER_TEMP ('arctarust-zip-' + [guid]::NewGuid().ToString('N'))
+          try {
+            New-Item -ItemType Directory -Path (Join-Path $fixture 'nested/empty') -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $fixture 'hello.txt'), 'Synthetic ZIP fixture')
+            [IO.File]::WriteAllBytes((Join-Path $fixture 'nested/empty.bin'), [byte[]]::new(0))
+            $data = [byte[]]::new(307200)
+            for ($i = 0; $i -lt $data.Length; $i++) { $data[$i] = [byte]($i % 251) }
+            [IO.File]::WriteAllBytes((Join-Path $fixture 'nested/payload.bin'), $data)
+            [IO.File]::WriteAllText((Join-Path $fixture 'nested/name with spaces.txt'), 'Another fixture')
+            $env:RX_LIVE = $fixture
+            $env:RX_POWERSHELL = (Get-Process -Id $PID).Path
+            Invoke-ExactTest 'jobs::tests::live_zip' 'LIVE compared 4 files x 3 unpackers, 0 mismatches'
+            Invoke-ExactTest 'zipx::tests::bench' 'BENCH noise'
+          } finally {
+            Remove-Item Env:RX_LIVE -ErrorAction SilentlyContinue
+            Remove-Item Env:RX_POWERSHELL -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
+          }
+      - name: Temporary-directory file copy benchmark
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          if ($drive.AvailableFreeSpace -lt 6GB) { throw 'Not enough disposable runner disk for the bounded copy benchmark' }
+          $fixture = Join-Path $env:RUNNER_TEMP ('arctarust-copy-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $fixture -ErrorAction Stop | Out-Null
+          try {
+            $env:RX_BENCH = $fixture
+            $lines = cargo test --locked --release -p rust-explorer --bin rust-explorer 'jobs::tests::bench' -- --ignored --exact --nocapture 2>&1
+            $code = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Output $_ }
+            $output = $lines -join "`n"
+            if ($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or
+                $output -notmatch 'BENCH copy small:' -or $output -notmatch 'BENCH copy big:' -or
+                $output -notmatch 'BENCH zip small:') { throw 'Copy benchmark did not complete' }
+            $original = Join-Path $fixture 'big/1gb.bin'
+            $old = Join-Path $fixture 'out-old/big/1gb.bin'
+            $new = Join-Path $fixture 'out-new/big/1gb.bin'
+            $expected = (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
+            foreach ($path in @($old, $new)) {
+              if ((Get-Item -LiteralPath $path).Length -ne 1GB -or
+                  (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $expected) {
+                throw 'Copied fixture does not match synthetic original'
+              }
+            }
+            Write-Output 'Both independent 1 GiB copies match the source SHA-256'
+          } finally {
+            Remove-Item Env:RX_BENCH -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $fixture -Recurse -Force
+          }
+  search-fixtures:
+    name: Rust Search synthetic index diagnostics
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Query and snapshot synthetic index
+        shell: pwsh
+        working-directory: plugins/rust-search
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-ExactTest([string]$Test, [string]$Evidence) {
+            $lines = cargo test --locked --release --bin rs $Test -- --ignored --exact --nocapture 2>&1
+            $code = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Output $_ }
+            $output = $lines -join "`n"
+            if ($code -ne 0 -or $output -notmatch 'test result: ok\. 1 passed;' -or $output -notmatch $Evidence) {
+              throw "Missing or failed exact diagnostic: $Test"
+            }
+          }
+          Invoke-ExactTest 'tests::bench_query_over_1_5m_names' 'query over 1499999 names: .*11111 hits'
+          Invoke-ExactTest 'tests::bench_snapshot_of_1_5m_names' 'snapshot \d+ MB: write'

@@ -5,16 +5,40 @@ mod explorer;
 mod journal;
 mod search;
 mod session;
+mod system_paths;
 mod taskmgr;
 mod tools;
 mod topbar;
 mod trial;
-pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tools::*, topbar::*, trial::*};
+pub(crate) use {explorer::*, journal::*, search::*, session::*, system_paths::*, taskmgr::*, tools::*, topbar::*, trial::*};
+
+/// Locate built-in system executables via Windows, never the caller's PATH.
+fn system_command(prog: &str) -> Result<PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let relative = match prog.to_ascii_lowercase().as_str() {
+        "reg" | "reg.exe" => "reg.exe",
+        "sc" | "sc.exe" => "sc.exe",
+        "taskkill" | "taskkill.exe" => "taskkill.exe",
+        "schtasks" | "schtasks.exe" => "schtasks.exe",
+        "powershell" | "powershell.exe" => r"WindowsPowerShell\v1.0\powershell.exe",
+        "curl" | "curl.exe" => "curl.exe",
+        _ if Path::new(prog).is_absolute() => return Ok(PathBuf::from(prog)),
+        _ => return Err(format!("Unsupported relative executable: {prog}")),
+    };
+    let mut buffer = vec![0u16; 32768];
+    // The buffer is writable for the number of UTF-16 units supplied.
+    let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if n == 0 || n >= buffer.len() {
+        return Err("Could not resolve the Windows system directory".into());
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n])).join(relative))
+}
 
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
+    let o = Command::new(system_command(prog)?).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
     if o.status.success() {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     } else {
@@ -35,9 +59,6 @@ pub(crate) fn soft(what: &str, r: Result<(), String>) {
     }
 }
 
-pub(crate) fn program_data() -> PathBuf {
-    PathBuf::from(env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
-}
 
 /// Start Menu shortcut: search and the bar's Start panel list Start Menu shortcuts only.
 pub(crate) fn start_lnk(name: &str) -> PathBuf {
@@ -45,7 +66,22 @@ pub(crate) fn start_lnk(name: &str) -> PathBuf {
 }
 
 pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), String> {
-    run("powershell", &["-NoProfile", "-Command", &format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{args}'; $s.Save()", lnk.display(), target.display())])
+    // Pass data via the child process environment, never interpolate it into
+    // elevated PowerShell source. Preserve Unicode paths and literal arguments.
+    let script = "$ErrorActionPreference = 'Stop'; $s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:ARCTARUST_SHORTCUT_PATH); $s.TargetPath=$env:ARCTARUST_SHORTCUT_TARGET; $s.Arguments=[string]$env:ARCTARUST_SHORTCUT_ARGS; $s.Save()";
+    let output = Command::new(system_command("powershell")?)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("ARCTARUST_SHORTCUT_PATH", lnk.as_os_str())
+        .env("ARCTARUST_SHORTCUT_TARGET", target.as_os_str())
+        .env("ARCTARUST_SHORTCUT_ARGS", args)
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("shortcut: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!("shortcut: {}", String::from_utf8_lossy(&output.stderr).trim()))
+    }
 }
 
 pub(crate) fn log(s: &str) {
@@ -81,30 +117,18 @@ pub(crate) fn reg_str(key: &str, name: &str) -> Option<String> {
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs")); // PAYLOAD: the exes listed in payload.txt, embedded by build.rs
 
-/// Update without rebuilding the launcher: an exe in `payload\` next to this one (or two levels up, the cargo
-/// target\release layout) wins over the embedded copy. Trust level = the launcher exe's own folder. Two levels up only from
-/// target\release: from C:\Program Files\WinRust it would be C:\payload, which any user may create.
-pub(crate) fn disk_payload() -> Option<PathBuf> {
-    let exe = env::current_exe().ok()?;
-    let d = exe.parent()?;
-    [Some(d.join("payload")), d.ends_with(r"target\release").then(|| d.join(r"..\..\payload"))].into_iter().flatten().find(|p| p.is_dir())
-}
+/// External executable overrides are deliberately disabled in the security patch.
+pub(crate) fn disk_payload() -> Option<PathBuf> { None }
 
 /// Unpacks the `need`ed bundled plugins, runs `f` on them, deletes them. The folder is under Program Files (admin-only writable),
 /// not %TEMP%: a user-level process must not be able to swap an exe that is about to be installed as a SYSTEM task.
 pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
     let d = program_files().join(format!("plugin-launcher-tmp-{}", std::process::id()));
-    fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-    let disk = disk_payload();
+    fs::create_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let unpack = |n: &&str| -> Result<(), String> {
         let bytes = PAYLOAD.iter().find(|(m, _)| m == n).ok_or(tf!("нет {n} в сборке", "{n} is missing from the build", ja: "{n} がビルドに含まれていません", pt: "{n} não está na compilação", zh: "构建中缺少 {n}"))?.1;
-        match disk.as_ref().map(|p| p.join(n)).filter(|p| p.is_file()) {
-            Some(src) => {
-                log(&tf!("{n}: из {}", "{n}: from {}", ja: "{n}: {} から", pt: "{n}: de {}", zh: "{n}：来自 {}", src.display()));
-                fs::copy(src, d.join(n)).map(|_| ())
-            }
-            None => fs::write(d.join(n), bytes),
-        }
+        fs::OpenOptions::new().write(true).create_new(true).open(d.join(n))
+            .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| tf!("распаковка {n}: {e}", "unpacking {n}: {e}", ja: "{n} を展開中: {e}", pt: "descompactando {n}: {e}", zh: "正在解压 {n}：{e}"))
     };
     let r = need.iter().try_for_each(unpack).and_then(|_| f(&d));
@@ -112,9 +136,6 @@ pub(crate) fn with_payload<T>(need: &[&str], f: impl FnOnce(&Path) -> Result<T, 
     r
 }
 
-pub(crate) fn program_files() -> PathBuf {
-    PathBuf::from(env::var("ProgramFiles").unwrap_or(r"C:\Program Files".into()))
-}
 
 // shortcut: Windows makes at most one restore point per 24 h and it needs System Protection on; failures are ignored.
 pub(crate) fn checkpoint() -> Result<(), String> {
@@ -127,6 +148,9 @@ pub(crate) fn checkpoint() -> Result<(), String> {
 // Shared by the window and the command line, so both do exactly the same thing.
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
+    if p.name == "rust-search" {
+        return Err("Rust Search is temporarily unavailable pending file-access authorization review.".into());
+    }
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用"))?;
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
@@ -144,7 +168,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
         log(&format!("{}: {rollback}", p.name));
         return Err(format!("{e} ({rollback})"));
     }
-    updater_sync(); // first install: the WinRust-update task appears (a failure is a warning)
+    updater_sync(); // retain uninstall registration; upstream scheduled updates remain disabled
     let w = WARN.lock().unwrap().clone();
     log(&format!("{}: {} {}", p.name, if was { t!("обновлён", "updated", ja: "更新済み", pt: "atualizado", zh: "已更新") } else { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装") }, w.join(" | ")));
     let note = if w.is_empty() { String::new() } else { tf!(" Предупреждений: {} (см. %ProgramData%\\plugin-launcher\\install.log).", " Warnings: {} (see %ProgramData%\\plugin-launcher\\install.log).", ja: " 警告: {} 件 (%ProgramData%\\plugin-launcher\\install.log を参照)。", pt: " Avisos: {} (veja %ProgramData%\\plugin-launcher\\install.log).", zh: " 警告：{}（见 %ProgramData%\\plugin-launcher\\install.log）。", w.len()) };
@@ -155,7 +179,8 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用"))?;
     WARN.lock().unwrap().clear();
-    init_soft();
+    // An unknown session must not redirect removal to the administrator's profile.
+    init()?;
     uninst().inspect_err(|e| log(&tf!("{}: ОШИБКА удаления {e}", "{}: uninstall ERROR {e}", ja: "{}: アンインストール エラー {e}", pt: "{}: ERRO ao desinstalar {e}", zh: "{}：卸载错误 {e}", p.name)))?;
     updater_sync();
     let w = WARN.lock().unwrap().clone();
@@ -166,10 +191,18 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 
 pub(crate) fn rollback() -> Result<String, String> {
     WARN.lock().unwrap().clear();
-    init_soft();
+    // An unknown session must not redirect removal to the administrator's profile.
+    init()?;
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell
     let errs: Vec<String> = PLUGINS.iter().rev().filter(|p| (p.installed)()).filter_map(|p| p.actions.and_then(|a| a.1().err().map(|e| format!("{}: {e}", p.name)))).collect();
-    updater_sync(); // nothing left: the update task and the installer copy go too
+    // Preserve the registered recovery installer and journal directory when any
+    // uninstall fails. A later retry may still need both, even if the plugin's
+    // installed predicate is now false after a partially completed uninstall.
+    if errs.is_empty() {
+        updater_sync();
+    } else {
+        log(&format!("rollback incomplete; recovery files retained: {}", errs.join("; ")));
+    }
     let warnings = WARN.lock().unwrap().join(" | ");
     let note = if warnings.is_empty() { "" } else {
         log(&format!("rollback: {warnings}"));

@@ -2230,6 +2230,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         if m == winrust_common::style::msg() {
             // the topbar switched the WinRust style: take it now (the desktop's list keeps its see-through colours)
             winrust_common::style::reload();
+            winrust_common::visual_material::invalidate_profile();
             if desk() { InvalidateRect(h, ptr::null(), 1); } else { ui::restyle(h); }
             return 0;
         }

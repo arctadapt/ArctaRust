@@ -484,7 +484,15 @@ mod tests {
         assert!(std::process::Command::new("tar").arg("-xf").arg(&z).arg("-C").arg(&a).status().unwrap().success());
         println!("LIVE tar unpacked in {:?}", t.elapsed());
         let t = Instant::now();
-        let ps = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &format!("Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force", z.display(), b.display())]).status().unwrap();
+        // Use a CI-selected PowerShell executable rather than loading a
+        // PowerShell 7 archive module inside Windows PowerShell 5.1.
+        // Paths are child-process data, not interpolated into script source.
+        let ps = std::process::Command::new(std::env::var_os("RX_POWERSHELL").unwrap_or_else(|| "powershell.exe".into()))
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $env:RX_ZIP_INPUT -DestinationPath $env:RX_ZIP_OUTPUT -Force"])
+            .env("RX_ZIP_INPUT", &z)
+            .env("RX_ZIP_OUTPUT", &b)
+            .status().unwrap();
         println!("LIVE Expand-Archive {} in {:?}", ps.success(), t.elapsed());
         assert!(ps.success());
         let t = Instant::now();

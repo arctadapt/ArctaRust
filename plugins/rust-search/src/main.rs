@@ -488,8 +488,15 @@ fn render(idx: &Index, drive: char, terms: &[String]) -> String {
 
 /// Pipe security: only SYSTEM, Administrators and `allow` (a user SID) get access. None = default (admins only).
 fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, String> {
-    let Some(sid) = allow else { return Ok(None) };
-    let sddl: Vec<u16> = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})").encode_utf16().chain([0]).collect();
+    // Always use an explicit ACL, even when no additional user is authorized.
+    let mut descriptor = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    if let Some(sid) = allow {
+        if !sid.starts_with("S-1-") || !sid[4..].split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+            return Err("Invalid authorized user SID".into());
+        }
+        descriptor.push_str(&format!("(A;;GRGW;;;{sid})"));
+    }
+    let sddl: Vec<u16> = descriptor.encode_utf16().chain([0]).collect();
     let mut sd = ptr::null_mut();
     let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) };
     if ok == 0 {
@@ -523,7 +530,7 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
 
     let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
     let pipe = unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
+        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
     };
     if pipe == INVALID_HANDLE_VALUE {
         return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
@@ -663,8 +670,9 @@ fn main() {
         args.drain(..2);
     }
     let cmd = args.first().map(String::as_str);
-    if cmd == Some("--serve") {
-        serve_log(drive);
+    if matches!(cmd, Some("--serve" | "--install")) {
+        eprintln!("Privileged Rust Search is temporarily disabled pending file-access authorization review.");
+        std::process::exit(1);
     }
     if matches!(cmd, Some("--serve" | "--install" | "--uninstall" | "--bench")) {
         let allow = args.iter().position(|a| a == "--allow").and_then(|i| args.get(i + 1)).cloned();

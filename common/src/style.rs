@@ -55,6 +55,7 @@ impl Style {
     }
 }
 
+static UNSAVED: AtomicU8 = AtomicU8::new(u8::MAX); // local theme choice if persistence failed
 static CUR: AtomicU8 = AtomicU8::new(u8::MAX); // index into ALL; MAX = not read yet
 static READ_AT: AtomicU64 = AtomicU64::new(0); // when the file was last read, ms since the epoch
 
@@ -75,8 +76,23 @@ fn store(s: Style) {
 pub fn reload() {
     crate::reload_lang(); // the same broadcast also announces a language switch
     // WINRUST_STYLE overrides the file for this process only (to look at a style without switching every window)
-    let name = std::env::var("WINRUST_STYLE").ok().or_else(|| file().and_then(|f| std::fs::read_to_string(f).ok()));
-    store(Style::parse(&name.unwrap_or_default()));
+    let preview = std::env::var("WINRUST_STYLE").ok();
+    let saved = file().and_then(|f| std::fs::read_to_string(f).ok());
+    store(resolve_style(UNSAVED.load(Relaxed), preview.as_deref(), saved.as_deref()));
+}
+
+fn resolve_style(unsaved: u8, preview: Option<&str>, saved: Option<&str>) -> Style {
+    // Explicit preview override retains its documented precedence.
+    if let Some(name) = preview { return Style::parse(name); }
+    ALL.get(unsaved as usize).copied().unwrap_or_else(|| Style::parse(saved.unwrap_or_default()))
+}
+
+fn persist_style(path: Option<PathBuf>, s: Style) -> std::io::Result<()> {
+    let path = path.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "ProgramData is unavailable"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, s.name())
 }
 
 /// The current style. The file is read again at most once a second, so a program that missed the broadcast still follows.
@@ -89,12 +105,24 @@ pub fn style() -> Style {
 
 /// Switches this process, writes the choice and tells the other WinRust windows to repaint in it.
 pub fn set_style(s: Style) {
-    store(s);
-    if let Some(f) = file() {
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(f, s.name());
+    let saved = persist_style(file(), s).is_ok();
+    let index = ALL.iter().position(|&v| v == s).unwrap_or(0) as u8;
+    UNSAVED.store(if saved { u8::MAX } else { index }, Relaxed);
+    let preview = std::env::var("WINRUST_STYLE").ok();
+    store(resolve_style(UNSAVED.load(Relaxed), preview.as_deref(), Some(s.name())));
+    if saved {
+        unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
     }
-    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// The chosen theme could not be persisted; only this process retains it.
+pub fn style_unsaved() -> bool {
+    UNSAVED.load(Relaxed) != u8::MAX
+}
+
+/// The optional developer preview overrides the shared theme in this process.
+pub fn style_preview_override() -> bool {
+    std::env::var("WINRUST_STYLE").is_ok()
 }
 
 fn autohide_file() -> Option<PathBuf> {
@@ -606,6 +634,31 @@ pub fn icon_face() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_theme_save_retains_local_choice_and_preview_has_priority() {
+        let index = ALL.iter().position(|&s| s == Style::Dock).unwrap() as u8;
+        assert_eq!(resolve_style(index, None, Some("normal")), Style::Dock);
+        assert_eq!(resolve_style(u8::MAX, None, Some("normal")), Style::Normal);
+        assert_eq!(resolve_style(index, Some("ruby"), Some("normal")), Style::Ruby);
+    }
+
+    #[test]
+    fn theme_save_reports_missing_path_and_invalid_parent() {
+        assert!(persist_style(None, Style::Dock).is_err());
+        let dir = std::env::temp_dir().join(format!("winrust-style-test-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir(&dir).unwrap();
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, "test").unwrap();
+        let result = persist_style(Some(blocker.join("style.txt")), Style::Dock);
+        let valid = dir.join("style.txt");
+        let success = persist_style(Some(valid.clone()), Style::Dock);
+        let stored = std::fs::read_to_string(&valid);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_err());
+        assert!(success.is_ok());
+        assert_eq!(stored.unwrap(), "dock");
+    }
 
     #[test]
     fn names_round_trip_and_junk_is_normal() {

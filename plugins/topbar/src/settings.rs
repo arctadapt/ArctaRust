@@ -11,7 +11,7 @@ const NAV_H: i32 = 40;
 const TOP: i32 = 76; // the first row under the section title
 const ROW: i32 = 44;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Side(usize),
     Row(usize),
@@ -148,11 +148,55 @@ pub(crate) unsafe fn relook(moved: bool) {
 
 /// Bar transparency (the window is layered; 100 % = opaque).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+    if gpu_surface::is_live_window(hwnd){
+        if gpu_surface::live_eligible(){return;}
+        gpu_surface::disable_live(hwnd);
+        return;
+    }
     SetLayeredWindowAttributes(hwnd, 0, (255 * i18n::style::bar_opacity() as u32 / 100) as u8, LWA_ALPHA);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
     format!("{v} %")
+}
+fn opacity_choices(current:u8)->Vec<(u8,String)>{
+    let mut values=vec![100u8,85,70,55,40];
+    if !values.contains(&current){values.push(current);}
+    values.sort_unstable_by(|a,b|b.cmp(a));
+    values.into_iter().map(|v|(v,pct(v))).collect()
+}
+fn choice_widths(natural:&mut[i32],room:i32,gap:i32,label_min:i32){
+    if natural.is_empty(){return;}
+    let gaps=gap*(natural.len() as i32-1);
+    let available=(room-gaps-label_min).max(natural.len() as i32);
+    if natural.iter().sum::<i32>()>available{
+        natural.fill((available/natural.len() as i32).max(1));
+    }
+}
+
+/// Optional glass-inspired preset; no compositor blur or system theme change.
+fn glass_dock_theme() -> i18n::style::Theme {
+    i18n::style::Theme {
+        name: "Glass Dock".into(),
+        style: i18n::style::Style::Dock,
+        colors: [rgb(28, 37, 52), rgb(88, 109, 139), rgb(48, 62, 83),
+            rgb(62, 81, 110), rgb(117, 190, 255), rgb(246, 249, 255), rgb(180, 196, 219)],
+        opacity: 94,
+    }
+}
+
+/// macOS-inspired presets using the existing dock and palette engine.
+fn macos_theme(dark: bool) -> i18n::style::Theme {
+    let colors = if dark {
+        [rgb(30, 30, 32), rgb(62, 62, 66), rgb(48, 48, 52), rgb(62, 62, 68), rgb(10, 132, 255), rgb(245, 245, 247), rgb(152, 152, 157)]
+    } else {
+        [rgb(236, 236, 240), rgb(209, 209, 214), rgb(224, 224, 229), rgb(210, 210, 216), rgb(0, 122, 255), rgb(29, 29, 31), rgb(99, 99, 102)]
+    };
+    i18n::style::Theme { name: if dark { "macOS Dark" } else { "macOS Light" }.into(), style: i18n::style::Style::Dock, colors, opacity: 92 }
+}
+
+fn dark_caption(bg: u32) -> bool {
+    (bg & 255) + ((bg >> 8) & 255) + ((bg >> 16) & 255) < 384
 }
 
 /// The rows of section `s`, with what each one does.
@@ -160,12 +204,43 @@ unsafe fn rows(s: usize) -> Vec<Row> {
     use i18n::style::{self as st, ALL, PALS, Side, Theme};
     match s {
         0 => {
-            let mut v = vec![head(t!("Тема", "Theme", ja: "テーマ", pt: "Tema", zh: "主题"))];
+            let mut v = vec![head("Appearance presets")];
+            v.push(Row::new("Blue Dock", Kind::Action, |_| {
+                // Apply only when the user explicitly selects the preset.
+                glass_dock_theme().apply();
+                st::set_side(Side::Bottom);
+                st::set_bar_size(2);
+                st::set_icon_size(100);
+                reload_icons();
+                relook(true);
+            }).swatch(rgb(117, 190, 255)).hint("Bottom / Large / 94%"));
+            for dark in [false, true] {
+                let th = macos_theme(dark);
+                v.push(Row::new(th.name.clone(), Kind::Action, move |_| {
+                    macos_theme(dark).apply();
+                    st::set_side(Side::Bottom);
+                    st::set_bar_size(2);
+                    st::set_icon_size(100);
+                    reload_icons();
+                    relook(true);
+                }).swatch(th.colors[0]).hint("Dock / magnify"));
+            }
+            v.push(head("Other styles"));
             for (k, &s) in ALL.iter().enumerate() {
                 v.push(radio(style_name(s), s == style(), move || {
+                    st::reset_custom(); // or the last preset's colours stay on top
                     st::set_style(s);
                     relook(false);
                 }).swatch(PALS[k].accent).hint(if s.beta() { "BETA" } else { "" }));
+            }
+            v.push(head("Visual performance"));
+            for (value,label,hint) in [(1,"Performance","Reduced motion / less visual work"),(0,"Balanced","Smooth motion / moderate detail"),(2,"Aesthetic","Full Dock magnification / detailed rim")] {
+                v.push(radio(label,VisualProfile::from_setting(value)==visual_profile(),move || {
+                    set_opt(Opt::VisualProfile,value);
+                    HV.with_borrow_mut(|v|v.clear());
+                    DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
+                    relook(false);
+                }).hint(hint));
             }
             v.push(head(t!("Цвета поверх темы", "Colors on top of the theme", ja: "テーマの上に適用する色", pt: "Cores sobre o tema", zh: "在主题之上的颜色")));
             let names = [
@@ -189,11 +264,29 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 relook(false);
             }));
             v.push(head(t!("Прозрачность", "Transparency", ja: "透明度", pt: "Transparência", zh: "透明度")));
-            let opts: Vec<_> = [100u8, 85, 70, 55, 40].into_iter().map(|v| (v, pct(v))).collect();
+            let current=st::bar_opacity();
+            let opts=opacity_choices(current);
             v.push(choice(t!("Непрозрачность панели", "Bar opacity", ja: "バーの不透明度", pt: "Opacidade da barra", zh: "任务栏不透明度"), &opts, st::bar_opacity(), |v| {
                 st::set_bar_opacity(v);
                 relook(false);
             }));
+            // Read-only status, after all interactive rows, never changes click indices.
+            v.push(head("Renderer and accessibility"));
+            v.push(head(gpu_surface::live_status(BAR.load(Relaxed) as HWND)));
+            if let Some(lines)=gpu_surface::live_metrics(BAR.load(Relaxed) as HWND){
+                for line in lines{v.push(head(&line));}
+            }
+            v.push(head(if animate_ui(){"Motion: enabled"}else{"Motion: reduced"}));
+            // Append status text so dynamic warnings do not shift any existing click targets.
+            if st::style_unsaved() {
+                v.push(head("Theme not saved: could not write ProgramData/WinRust/style.txt"));
+            }
+            if st::style_preview_override() {
+                v.push(head("WINRUST_STYLE overrides the theme in this process"));
+            }
+            if st::custom_colors().is_some() {
+                v.push(head("Custom colors active: reset theme colors to see stock palette"));
+            }
             v
         }
         1 => {
@@ -435,10 +528,11 @@ pub(crate) unsafe fn bar_settings() {
 unsafe fn frame(h: HWND) {
     let p = pal();
     let set = |attr: u32, v: u32| windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(h, attr, &v as *const u32 as _, 4);
-    set(20, !style().light() as u32); // dark caption buttons, except on the light styles
-    set(35, mix(p.bg, p.text, 0.03)); // caption: one surface with the section list
+    set(20, dark_caption(p.bg) as u32); // follow the actual background, including custom colours
+    let material=winrust_common::visual_material::enabled();
+    set(35, if material { winrust_common::visual_material::sidebar(p.bg) } else { mix(p.bg, p.text, 0.03) });
     set(36, p.text);
-    set(34, mix(p.bg, p.text, 0.1));
+    set(34, if material { winrust_common::visual_material::rim(p.bg) } else { mix(p.bg, p.text, 0.1) });
     set(33, if style().square() { 1 } else { 2 });
 }
 
@@ -452,6 +546,8 @@ unsafe fn content_h(h: HWND) -> i32 {
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
         (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        HITS.set(Vec::new());
+        HOVER.set(None);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -468,6 +564,8 @@ unsafe fn activate(h: HWND, i: usize, opt: Option<usize>) {
     if IsWindow(h) == 0 {
         return; // the action closed the window
     }
+    HITS.set(Vec::new());
+    HOVER.set(None);
     SetWindowTextW(h, wide(title()).as_ptr()); // the language may have changed
     frame(h);
     InvalidateRect(h, null(), 0);
@@ -522,8 +620,31 @@ unsafe fn key(h: HWND, vk: u16) {
     InvalidateRect(h, null(), 0);
 }
 
+/// A specific choice chip must win over its enclosing row, independent of draw order.
+fn hit_at(hits: &[(RECT, Hit)], x: i32, y: i32) -> Option<Hit> {
+    let mut row = None;
+    for (r, target) in hits.iter().rev() {
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            if matches!(target, Hit::Chip(..)) {
+                return Some(*target);
+            }
+            if row.is_none() { row = Some(*target); }
+        }
+    }
+    row
+}
+
+/// Hit rectangles must match the visible, clipped portion of each control.
+fn clipped_hit(r: RECT, bounds: RECT) -> Option<RECT> {
+    let r = RECT {
+        left: r.left.max(bounds.left), top: r.top.max(bounds.top),
+        right: r.right.min(bounds.right), bottom: r.bottom.min(bounds.bottom),
+    };
+    (r.left < r.right && r.top < r.bottom).then_some(r)
+}
+
 unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+    HITS.with_borrow(|v| hit_at(v, x, y))
 }
 
 unsafe fn paint(h: HWND) {
@@ -532,11 +653,16 @@ unsafe fn paint(h: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(h, &mut cr);
     let (cw, ch) = (cr.right, cr.bottom);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cw, ch));
-    let old = SelectObject(dc, bmp);
+    if wdc.is_null() || cw<=0 || ch<=0 {HITS.set(Vec::new());EndPaint(h,&ps);return;}
+    let buffer=FrameBuffer::new(wdc,cw,ch,false);
+    let dc=buffer.as_ref().map_or(wdc,|b|b.dc);
     SetBkMode(dc, TRANSPARENT as i32);
     let p = pal();
-    let (card, side, line) = (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1));
+    use winrust_common::visual_material as material;
+    let glass=material::enabled();
+    let detail=visual_profile().glass_detail();
+    let panel=if glass{material::glass_chrome(p.bg,p.accent,detail)}else{p.bg};
+    let (card, side, line) = if glass { (material::glass_card(p.bg,p.accent,detail),material::glass_chrome(material::sidebar(p.bg),p.accent,detail),mix(p.line,material::rim(p.bg),detail)) } else { (card(), mix(p.bg, p.text, 0.03), mix(p.bg, p.text, 0.1)) };
     let hover_c = mix(card, p.text, 0.06);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
@@ -549,8 +675,8 @@ unsafe fn paint(h: HWND) {
         fill(dc, RECT { left: r.left + sc(2), top: r.top + sc(2), right: r.right - sc(2), bottom: r.bottom - sc(2) }, card, rad - sc(4));
     };
     let mut hits = Vec::new();
-    fill(dc, cr, p.bg, 0);
-    winrust_common::style::backdrop(dc, RECT { left: sc(SIDE_W), ..cr }, SCALE.get());
+    fill(dc,cr,panel,0);
+    if !glass {winrust_common::style::backdrop(dc,RECT{left:sc(SIDE_W),..cr},SCALE.get());}
     fill(dc, RECT { right: sc(SIDE_W), ..cr }, side, 0);
     fill(dc, RECT { left: sc(SIDE_W), right: sc(SIDE_W) + 1, ..cr }, line, 0);
 
@@ -560,9 +686,10 @@ unsafe fn paint(h: HWND) {
         let r = RECT { left: sc(10), top: sc(NAV_TOP + NAV_H * i as i32), right: sc(SIDE_W - 10), bottom: sc(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
         let sel = i == SEC.get();
         if sel || hov == Some(Hit::Side(i)) {
-            fill(dc, r, if sel { line } else { mix(side, p.text, 0.05) }, rr(16));
+            let selected=if glass {material::selection(side,p.accent)} else {line};
+            fill(dc, r, if sel { selected } else { mix(side, p.text, 0.05) }, rr(if glass {20} else {16}));
         }
-        if sel {
+        if sel && !glass {
             fill(dc, RECT { left: r.left, top: r.top + sc(10), right: r.left + sc(3), bottom: r.bottom - sc(10) }, p.accent, sc(3));
         }
         if sel && keys && IN_SIDE.get() {
@@ -599,7 +726,11 @@ unsafe fn paint(h: HWND) {
         while i < rs.len() && rs[i].live() {
             i += 1;
         }
-        fill(dc, RECT { left: cl, top: y_of(s), right: crt, bottom: y_of(i) }, card, rr(16));
+        let group=RECT {left:cl,top:y_of(s),right:crt,bottom:y_of(i)};
+        if glass {
+            fill(dc,group,line,rr(20));
+            fill(dc,RECT {left:group.left+1,top:group.top+1,right:group.right-1,bottom:group.bottom-1},card,rr(18));
+        } else { fill(dc,group,card,rr(16)); }
     }
     for (i, r) in rs.iter().enumerate() {
         let rc = RECT { left: cl, top: y_of(i), right: crt, bottom: y_of(i + 1) };
@@ -653,8 +784,13 @@ unsafe fn paint(h: HWND) {
             }
             Kind::Choice(opts, cur) => {
                 SelectObject(dc, f_small);
-                let ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
-                let mut x = rx - ws.iter().sum::<i32>() - sc(4) * (ws.len() as i32 - 1).max(0);
+                let mut ws: Vec<i32> = opts.iter().map(|o| (text_size(dc, f_small, o).0 + sc(22)).max(sc(48))).collect();
+                let gap = sc(4);
+                let gaps=gap*(ws.len() as i32-1).max(0);
+                // Preserve space for the label, not just the chips.
+                let room=(rx-lx).max(0);
+                choice_widths(&mut ws,room,gap,sc(112).min(room/3));
+                let mut x = rx - ws.iter().sum::<i32>() - gaps;
                 let pill = sc(28);
                 for (k, o) in opts.iter().enumerate() {
                     let pr = RECT { left: x, top: cy - pill / 2, right: x + ws[k], bottom: cy - pill / 2 + pill };
@@ -665,7 +801,7 @@ unsafe fn paint(h: HWND) {
                     hits.push((pr, Hit::Chip(i, k)));
                     x += ws[k] + sc(4);
                 }
-                rx -= ws.iter().sum::<i32>() + sc(4) * opts.len() as i32 + sc(12);
+                rx = (rx - ws.iter().sum::<i32>() - gaps - sc(12)).max(lx);
             }
             Kind::Action => {
                 SelectObject(dc, f_glyph);
@@ -676,30 +812,37 @@ unsafe fn paint(h: HWND) {
             Kind::Head => {}
         }
         let hint = if r.confirm && ARMED.get() { t!("Нажмите ещё раз, чтобы подтвердить", "Click again to confirm", ja: "もう一度クリックして確定", pt: "Clique de novo para confirmar", zh: "再次点击以确认") } else { r.hint.as_str() };
+        let stacked=!hint.is_empty() && !matches!(r.kind,Kind::Choice(..));
         let mut hint_w = 0;
-        if !hint.is_empty() {
+        if stacked {
+            SelectObject(dc,f_small);
+            text(dc,hint,RECT{left:lx,top:cy+sc(1),right:rx,bottom:rc.bottom-sc(3)},if hint=="BETA" || r.confirm{i18n::style::BAD}else{p.dim},DT_LEFT);
+        } else if !hint.is_empty() {
             SelectObject(dc, f_small);
-            hint_w = text_size(dc, f_small, hint).0.min((rx - lx) / 2);
+            hint_w = text_size(dc, f_small, hint).0.min((rx - lx).max(0) / 2);
             text(dc, hint, RECT { left: rx - hint_w, right: rx, ..rc }, if hint == "BETA" { rgb(255, 59, 48) } else if r.confirm { i18n::style::BAD } else { p.dim }, DT_RIGHT);
             hint_w += sc(12);
         }
         SelectObject(dc, f_body);
-        text(dc, &r.label, RECT { left: lx, right: rx - hint_w, ..rc }, label_c, DT_LEFT);
+        if rx - hint_w > lx {
+            text(dc,&r.label,RECT{left:lx,right:rx-hint_w,bottom:if stacked{cy+sc(2)}else{rc.bottom},..rc},label_c,DT_LEFT);
+        }
         hits.push((rc, Hit::Row(i)));
     }
     RestoreDC(dc, saved);
-    let top = sc(TOP - 8); // rows scrolled under the title take no clicks
-    hits.retain(|(r, h)| matches!(h, Hit::Side(_)) || r.bottom > top);
-    HITS.set(hits);
-    BitBlt(wdc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
+    let content = RECT { left: sc(SIDE_W) + 1, top: sc(TOP - 8), right: cw, bottom: ch };
+    let sidebar = RECT { left: 0, top: 0, right: sc(SIDE_W), bottom: ch };
+    HITS.set(hits.into_iter().filter_map(|(r, target)| {
+        clipped_hit(r, if matches!(target, Hit::Side(_)) { sidebar } else { content })
+            .map(|r| (r, target))
+    }).collect());
+    if buffer.is_some(){BitBlt(wdc,0,0,cw,ch,dc,0,0,SRCCOPY);}
+    if !of.is_null() && of as isize != -1 {SelectObject(dc,of);}
     for f in [f_body, f_title, f_small, f_head, f_glyph] {
         DeleteObject(f);
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    EndPaint(h, &ps);
+    drop(buffer);
+    EndPaint(h,&ps);
 }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -708,6 +851,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
         WM_SIZE => {
+            HITS.set(Vec::new());
+            HOVER.set(None);
             InvalidateRect(h, null(), 0);
         }
         WM_GETMINMAXINFO => {
@@ -748,6 +893,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_MOUSEWHEEL => {
             let d = (wp >> 16) as i16 as i32;
             SCROLL.set((SCROLL.get() - d * ROW / 120 * 2).max(0)); // paint clamps the bottom end
+            HITS.set(Vec::new());
             HOVER.set(None);
             InvalidateRect(h, null(), 0);
         }
@@ -770,6 +916,67 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opacity_choices_preserve_custom_and_preset_values(){
+        for current in [30,40,70,85,92,94,100]{
+            let opts=opacity_choices(current);
+            assert_eq!(opts.iter().filter(|(v,_)|*v==current).count(),1);
+            assert!(opts.windows(2).all(|p|p[0].0>p[1].0));
+        }
+    }
+    #[test]
+    fn chip_widths_reserve_label_space(){
+        let mut widths=[60;6];
+        choice_widths(&mut widths,300,4,100);
+        assert!(widths.iter().sum::<i32>()+20<=200);
+        let mut small=[48;3];
+        choice_widths(&mut small,420,4,100);
+        assert_eq!(small,[48;3]);
+    }
+    #[test]
+    fn macos_presets_use_dock_and_matching_caption_contrast() {
+        let light = macos_theme(false);
+        let dark = macos_theme(true);
+        assert_eq!(light.style, i18n::style::Style::Dock);
+        assert_eq!(dark.style, i18n::style::Style::Dock);
+        assert_eq!((light.opacity, dark.opacity), (92, 92));
+        assert!(!dark_caption(light.colors[0]));
+        assert!(dark_caption(dark.colors[0]));
+    }
+
+    #[test]
+    fn glass_dock_is_an_opt_in_existing_style_preset() {
+        let t = glass_dock_theme();
+        assert_eq!(t.style, i18n::style::Style::Dock);
+        assert_eq!(t.opacity, 94);
+        assert!(t.colors.iter().all(|&c| c <= 0xFFFFFF));
+    }
+
+    #[test]
+    fn choice_chips_win_over_enclosing_row() {
+        let row = RECT { left: 20, top: 80, right: 320, bottom: 124 };
+        let left = RECT { left: 120, top: 88, right: 180, bottom: 116 };
+        let right = RECT { left: 184, top: 88, right: 244, bottom: 116 };
+        let hits = [(left, Hit::Chip(5, 0)), (right, Hit::Chip(5, 1)), (row, Hit::Row(5))];
+        assert_eq!(hit_at(&hits, 150, 100), Some(Hit::Chip(5, 0)));
+        assert_eq!(hit_at(&hits, 210, 100), Some(Hit::Chip(5, 1)));
+        assert_eq!(hit_at(&hits, 182, 100), Some(Hit::Row(5)));
+        assert_eq!(hit_at(&hits, 320, 100), None);
+        assert_eq!(hit_at(&hits, 150, 124), None);
+    }
+
+    #[test]
+    fn scrolled_and_overflowing_controls_only_hit_visible_pixels() {
+        let bounds = RECT { left: 220, top: 68, right: 600, bottom: 400 };
+        let chip = RECT { left: 200, top: 50, right: 260, bottom: 90 };
+        let clipped = clipped_hit(chip, bounds).unwrap();
+        let hits = [(clipped, Hit::Chip(3, 2))];
+        assert_eq!(hit_at(&hits, 240, 75), Some(Hit::Chip(3, 2)));
+        assert_eq!(hit_at(&hits, 210, 75), None);
+        assert_eq!(hit_at(&hits, 240, 60), None);
+        assert!(clipped_hit(RECT { bottom: 68, ..chip }, bounds).is_none());
+    }
 
     #[test]
     fn keys_skip_captions_and_stop_at_the_ends() {

@@ -3,7 +3,7 @@
 pub(crate) const RUST_EXPLORER: &str = "rust-explorer";
 
 pub(crate) fn selected_by_default(name: &str, installed: bool) -> bool {
-    name != RUST_EXPLORER || installed
+    installed || (name != RUST_EXPLORER && name != "rust-search")
 }
 
 /// The "Express" choice of the window: the recommended components (not the Explorer replacement, never the extras), and
@@ -54,7 +54,9 @@ mod tests {
     fn fresh_install_does_not_replace_explorer_by_default() {
         assert!(!selected_by_default(RUST_EXPLORER, false));
         assert!(selected_by_default("topbar", false));
-        assert!(selected_by_default("rust-search", false));
+        assert!(!selected_by_default("rust-search", false));
+        assert!(selected_by_default("rust-search", true));
+        assert!(!express_pick("rust-search", true, false));
     }
 
     #[test]

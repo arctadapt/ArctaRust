@@ -106,10 +106,38 @@ fn phy_name(t: i32) -> &'static str {
     }
 }
 
+static APP_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static APPS: Mutex<Vec<(String, Vec<u16>)>> = Mutex::new(Vec::new()); // Start menu shortcuts: (name, .lnk path)
 pub static PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); // `--preview`: stays open without focus
 static BRIGHT: AtomicI32 = AtomicI32::new(-1); // -1 = no controllable display (desktop PC)
 const ROWS: usize = 10;
+const GRID_COLS: usize = 5;
+const GRID_ROWS: usize = 4;
+fn launchpad() -> bool { dock() }
+fn visible_apps(grid: bool) -> usize { if grid { GRID_COLS * GRID_ROWS } else { ROWS } }
+
+// Geometry shared by painting and hit testing, in logical pixels.
+fn app_bounds(w: i32, top: i32, i: usize, grid: bool) -> (i32,i32,i32,i32) {
+    if !grid { return (12,top+40*i as i32,w-12,top+40*(i as i32+1)); }
+    let col=(i%GRID_COLS) as i32;
+    let row=(i/GRID_COLS) as i32;
+    let l=16+col*(w-32)/GRID_COLS as i32;
+    let right=16+(col+1)*(w-32)/GRID_COLS as i32;
+    (l+3,top+row*96+3,right-3,top+(row+1)*96-3)
+}
+
+fn selection_step(current: usize, count: usize, key: u16, grid: bool) -> usize {
+    let step=if grid { GRID_COLS } else { 1 };
+    let current=current.min(count.saturating_sub(1));
+    match key {
+        VK_UP => current.saturating_sub(step),
+        VK_DOWN => (current+step).min(count.saturating_sub(1)),
+        VK_LEFT => current.saturating_sub(1),
+        VK_RIGHT => (current+1).min(count.saturating_sub(1)),
+        _ => current,
+    }
+}
+
 /// The app list starts under the store banner, or in its place (#352).
 fn list_y() -> i32 { if crate::opt(crate::Opt::NoStore) != 0 { 66 } else { 128 } }
 
@@ -125,14 +153,24 @@ thread_local! {
     static CONNECTING: RefCell<Option<(String, u64)>> = const { RefCell::new(None) }; // the network being joined and since when: its row animates
     static CTX: RefCell<Option<(String, i32, i32, u64)>> = const { RefCell::new(None) }; // Wi-Fi right-click menu: network (by name: the list reorders), x, y (px), opened at
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    // The rendered result owns its app identities, not mutable catalog indices.
+    static DISPLAYED: RefCell<std::rc::Rc<Vec<(String,Vec<u16>)>>> = RefCell::new(std::rc::Rc::new(Vec::new()));
+    static DISPLAY_REV: Cell<u64> = const { Cell::new(0) };
+    static START_IDLE: Cell<u8> = const { Cell::new(0) };
+    static DISPLAY_QUERY: RefCell<String> = const { RefCell::new(String::new()) };
+    static APP_HITS: RefCell<Vec<(RECT,usize)>> = const { RefCell::new(Vec::new()) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SELALL: Cell<bool> = const { Cell::new(false) }; // Ctrl+A in the search: the next key replaces the query
-    static ICONS: RefCell<HashMap<Vec<u16>, HICON>> = RefCell::new(HashMap::new()); // by path: the app list is reloaded and reordered
+    static ICONS: RefCell<HashMap<(Vec<u16>,i32),(HICON,u64)>> = RefCell::new(HashMap::new()); // owned icon, last use; keyed by pixel size
     static SEL: Cell<usize> = const { Cell::new(0) }; // Start: the row Enter opens (arrow keys move it)
     static OVER: Cell<Option<Act>> = const { Cell::new(None) };
     static DRAG: Cell<u8> = const { Cell::new(0) }; // 0 none, 1 volume slider, 2 brightness slider
     static MENU_X: Cell<i32> = const { Cell::new(0) };
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
+    static MENU_ANCHOR: Cell<Option<RECT>> = const { Cell::new(None) };
+    static LIVE_ALPHA: Cell<u8> = const { Cell::new(255) };
+    static CLOSE_ALPHA: Cell<u8> = const { Cell::new(255) };
+    static GHOST_FROM_TOP: Cell<bool> = const { Cell::new(false) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
@@ -181,7 +219,12 @@ fn weekday_initials() -> [&'static str; 7] {
 // ---------- data ----------
 
 /// Background: collects the Start menu shortcuts once.
+static CATALOG_BUSY: AtomicBool=AtomicBool::new(false);
 pub fn load_apps() {
+    if CATALOG_BUSY.swap(true,Relaxed) {return;}
+    struct Reset;
+    impl Drop for Reset {fn drop(&mut self){CATALOG_BUSY.store(false,Relaxed);}}
+    let _reset=Reset;
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -227,7 +270,9 @@ pub fn load_apps() {
     v.iter().filter_map(|a| group_of(&wstr(&a.1)).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); (g, id) }));
     v.sort_by_key(|a| a.0.to_lowercase());
-    *APPS.lock().unwrap() = v;
+    let mut apps=APPS.lock().unwrap();
+    *apps=v;
+    APP_REV.fetch_add(1,Relaxed);
 }
 
 const GROUP: &str = "group:";
@@ -328,7 +373,9 @@ fn pin_file() -> PathBuf {
 }
 
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let mut pinned=PINNED.lock().unwrap();
+    *pinned=std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    APP_REV.fetch_add(1,Relaxed);
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -394,46 +441,93 @@ pub fn start_toggle(path: &str) {
         None => p.push(path.to_string()),
     }
     let _ = std::fs::write(pin_file(), p.join("\n"));
+    APP_REV.fetch_add(1,Relaxed);
 }
 
-static EXE_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Programs that have no Start menu shortcut (a loose loliland.exe): asks rust-search for .exe files matching what is typed
-/// and adds them to the app list, where the normal ranking picks them up. Debounced; the panel repaints when they arrive.
-fn find_loose_exes(hw: HWND) {
-    let q = QUERY.with_borrow(|q| q.trim().to_string());
-    let gen_ = EXE_GEN.fetch_add(1, Relaxed) + 1;
-    let rs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
-    if q.chars().count() < 2 || !rs.is_file() {
-        return;
+// Loose executable matches belong to the current query, not the installed
+// application catalog. Keep at most one in-flight request and one pending.
+const LOOSE_LIMIT:usize=12;
+#[derive(Default)]
+struct LooseSearch {
+    generation:u64,
+    query:String,
+    pending:Option<(u64,String)>,
+    busy:bool,
+    results:Vec<(String,Vec<u16>)>,
+}
+impl LooseSearch {
+    fn reset(&mut self,q:String){
+        self.generation=self.generation.wrapping_add(1);
+        self.query=q;
+        self.pending=None;
+        if !self.results.is_empty(){
+            self.results.clear();
+            APP_REV.fetch_add(1,Relaxed);
+        }
     }
-    let hw = hw as isize;
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if EXE_GEN.load(Relaxed) != gen_ {
-            return; // typed on: a newer search is coming
+    fn publish(&mut self,generation:u64,mut results:Vec<(String,Vec<u16>)>)->bool{
+        if self.generation!=generation{return false;}
+        results.truncate(LOOSE_LIMIT);
+        if self.results!=results{
+            self.results=results;
+            APP_REV.fetch_add(1,Relaxed);
         }
-        // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
-        let found = winrust_common::search::ask_all(&q);
-        let mut apps = APPS.lock().unwrap();
-        let mut added = false;
-        for line in found.iter().filter(|l| l.to_lowercase().ends_with(".exe")).take(12) {
-            let w = wide(line);
-            if apps.iter().any(|a| a.1 == w) {
-                continue;
-            }
-            let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
-            apps.push((name, w));
-            added = true;
-        }
-        drop(apps);
-        if added {
-            unsafe { InvalidateRect(hw as HWND, null(), 0) };
-        }
-    });
+        true
+    }
+}
+static LOOSE:std::sync::LazyLock<Mutex<LooseSearch>>=std::sync::LazyLock::new(||Mutex::new(LooseSearch::default()));
+
+fn clear_loose_exes(){
+    LOOSE.lock().unwrap().reset(String::new());
 }
 
-fn filtered() -> Vec<usize> {
+fn find_loose_exes(){
+    let q=QUERY.with_borrow(|q|q.trim().to_string());
+    let rs=PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rs-search\rs.exe");
+    let mut state=LOOSE.lock().unwrap();
+    if state.query==q{return;}
+    state.reset(q.clone());
+    if q.chars().count()<2 || !rs.is_file(){return;}
+    state.pending=Some((state.generation,q));
+    if state.busy{return;}
+    state.busy=true;
+    drop(state);
+    // One short-lived worker per burst, with no direct HWND access. A
+    // completed request is published only if the query is still current.
+    if std::thread::Builder::new().name("launchpad-search".into()).spawn(||{
+        loop{
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let job={
+                let mut state=LOOSE.lock().unwrap();
+                match state.pending.take(){
+                    Some(job)=>job,
+                    None=>{state.busy=false;return;}
+                }
+            };
+            let (generation,q)=job;
+            let found=winrust_common::search::ask_all(&q);
+            let mut matches=Vec::new();
+            for line in found.iter().filter(|l|l.to_lowercase().ends_with(".exe")){
+                let path=wide(line);
+                if matches.iter().any(|(_,p)|p==&path){continue;}
+                let name=std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                matches.push((name,path));
+                if matches.len()>=LOOSE_LIMIT{break;}
+            }
+            let mut state=LOOSE.lock().unwrap();
+            state.publish(generation,matches);
+            // The existing Start timer observes APP_REV and repaints. No
+            // stale HWND can be invalidated by the search worker.
+            if state.pending.is_none(){state.busy=false;return;}
+        }
+    }).is_err(){
+        let mut state=LOOSE.lock().unwrap();
+        state.busy=false;
+        state.pending=None;
+    }
+}
+
+fn filtered() -> Vec<(String,Vec<u16>)> {
     let q = QUERY.with_borrow(|q| q.to_lowercase());
     let mut apps = APPS.lock().unwrap();
     if q.is_empty() {
@@ -454,11 +548,14 @@ fn filtered() -> Vec<usize> {
             })
             .collect();
         let paths: Vec<String> = apps.iter().map(|a| wstr(&a.1)).collect();
-        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap());
+        return grouped(&paths, v, &OPEN_GROUP.lock().unwrap()).into_iter().filter_map(|i| apps.get(i).cloned()).collect();
     }
+    // Query-local results are never added to APPS or shown on the empty grid.
+    let loose=LOOSE.lock().unwrap();
+    let candidates:Vec<_>=apps.iter().chain(loose.results.iter().filter(|a|loose.query.to_lowercase()==q.trim() && !apps.iter().any(|b|b.1==a.1))).collect();
     // typed in the wrong layout: those matches come after the direct ones
     let fq = flip_layout(&q);
-    let mut v: Vec<(u8, u32, usize)> = apps
+    let mut v: Vec<(u8, u32, usize)> = candidates
         .iter()
         .enumerate()
         .filter(|(_, a)| !wstr(&a.1).starts_with(GROUP))
@@ -469,8 +566,63 @@ fn filtered() -> Vec<usize> {
         })
         .collect();
     v.sort_unstable(); // best match, then most launched, then alphabetical (the list is sorted by name)
-    v.into_iter().map(|x| x.2).collect()
+    v.into_iter().filter_map(|x|candidates.get(x.2).map(|a|(**a).clone())).collect()
 }
+
+fn results_dirty(revision:u64,painted:u64,query:&str,painted_query:&str)->bool {
+    revision!=painted || query!=painted_query
+}
+fn start_dirty()->bool {
+    QUERY.with_borrow(|q|DISPLAY_QUERY.with_borrow(|d|results_dirty(APP_REV.load(Relaxed),DISPLAY_REV.get(),q,d)))
+}
+fn refresh_displayed() {
+    // Read revision before taking the snapshot. A concurrent update can
+    // cause an extra refresh, but can never mark stale data as current.
+    let revision=APP_REV.load(Relaxed);
+    if start_dirty() {
+        let next=filtered();
+        DISPLAY_QUERY.set(QUERY.with_borrow(|q|q.clone()));
+        DISPLAYED.set(std::rc::Rc::new(next));
+        DISPLAY_REV.set(revision);
+    }
+}
+
+fn displayed_app(i: usize) -> Option<(String,Vec<u16>)> {
+    let current = QUERY.with_borrow(|q| DISPLAY_QUERY.with_borrow(|d| d == q));
+    if !current { return None; }
+    DISPLAYED.with_borrow(|v| v.get(i).cloned())
+}
+
+const ICON_CACHE_LIMIT:usize=192;
+unsafe fn app_icon(path:&[u16],px:i32)->HICON {
+    if wstr(path).starts_with(GROUP) {return null_mut();}
+    let px=px.max(1);
+    let key=(path.to_vec(),px);
+    let now=now_ms();
+    ICONS.with_borrow_mut(|icons| {
+        if let Some((icon,used))=icons.get_mut(&key) {*used=now;return *icon;}
+        if icons.len()>=ICON_CACHE_LIMIT {
+            if let Some(old)=icons.iter().min_by_key(|(_,(_,used))|*used).map(|(k,_)|k.clone()) {
+                if let Some((icon,_))=icons.remove(&old) {if !icon.is_null(){DestroyIcon(icon);}}
+            }
+        }
+        let mut icon=item_icon(&resolve_cmd(&wstr(path)),px);
+        if icon.is_null(){let target=lnk_target(path);icon=lnk_icon(path,&target);}
+        icons.insert(key,(icon,now));
+        icon
+    })
+}
+
+fn visible_offset(offset:usize,count:usize,capacity:usize)->usize {
+    offset.min(count.saturating_sub(capacity))
+}
+
+fn scroll_selection(sel:usize,offset:usize,count:usize,capacity:usize)->usize {
+    if count==0 || capacity==0 { return 0; }
+    let start=visible_offset(offset,count,capacity);
+    sel.clamp(start,start.saturating_add(capacity-1).min(count-1))
+}
+
 
 /// The built-in panel through the video driver (`\\.\LCD`, what Windows' own slider talks to): needs no admin rights and no
 /// PowerShell. IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS 0x230498 answers (policy, AC %, DC %); IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS
@@ -697,7 +849,7 @@ fn note_x(w: i32, i: i32) -> RECT {
 
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
+        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders() + quick_header()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, 640),
@@ -779,8 +931,10 @@ fn set_order(o: [u8; TILES as usize]) {
 }
 
 /// Top left of grid place `p`, in unscaled pixels.
+fn quick_header() -> i32 { if dock() { 36 } else { 0 } }
+
 fn slot(p: usize) -> (i32, i32) {
-    (16 + 112 * (p % 3) as i32, 16 + 84 * (p / 3) as i32)
+    (16 + 112 * (p % 3) as i32, 16 + quick_header() + 84 * (p / 3) as i32)
 }
 
 /// Top left of a tile, in unscaled pixels.
@@ -845,12 +999,12 @@ unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     TILE_POS.set(pos);
     pos.map(|(x, y)| (x.round() as i32, y.round() as i32))
 }
-const SL_TOP: i32 = 16 + 84 * 3 + 4; // the sliders' first row, under the tiles
+fn slider_top() -> i32 { 16 + 84 * 3 + 4 + quick_header() } // first row under tiles
 const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
 
 /// The player card: under the sliders, above the footer.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 12;
+    let t = slider_top() + 44 * sliders() + 12;
     r(16, t, w - 16, t + MEDIA_H - 8)
 }
 
@@ -913,7 +1067,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 let x = mc.right - sc(16 + 40 * (3 - j as i32));
                 v.push((RECT { left: x, top: mc.top + sc(10), right: x + sc(36), bottom: mc.bottom - sc(10) }, Act::Media(j)));
             }
-            let mut y = SL_TOP;
+            let mut y = slider_top();
             if BRIGHT.load(Relaxed) >= 0 {
                 v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
                 y += 44;
@@ -951,9 +1105,14 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             menu_rows().0.into_iter().enumerate().map(|(i, (t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect()
         }
         Kind::Start => {
-            let f = filtered();
-            let s = SCROLL.get();
-            let mut v: Vec<_> = (0..ROWS).filter(|i| s + i < f.len()).map(|i| (r(12, list_y() + 40 * i as i32, w - 12, list_y() + 40 * (i as i32 + 1)), Act::App(s + i))).collect();
+            let count=DISPLAYED.with_borrow(|v|v.len());
+            let grid=launchpad();
+            let capacity=visible_apps(grid);
+            let s=visible_offset(SCROLL.get(),count,capacity);
+            let mut v: Vec<_> = (0..capacity).filter(|i| s + i < count).map(|i| {
+                let (l,t,rr,b)=app_bounds(w,list_y(),i,grid);
+                (r(l,t,rr,b), Act::App(s+i))
+            }).collect();
             if crate::opt(crate::Opt::NoStore) == 0 {
                 v.push((r(20, 66, w - 20, 118), Act::Store));
             }
@@ -965,7 +1124,13 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
-    rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    let contains=|r:&RECT| x>=r.left && x<r.right && y>=r.top && y<r.bottom;
+    if k==Kind::Start {
+        let control=rects(k).into_iter().rev().find(|(r,a)|!matches!(a,Act::App(_))&&contains(r));
+        if control.is_some(){return control;}
+        return APP_HITS.with_borrow(|hits| hits.iter().find(|(r,_)|contains(r)).map(|(r,i)|(*r,Act::App(*i))));
+    }
+    rects(k).into_iter().rev().find(|(r,_)|contains(r))
 }
 
 // ---------- open / close ----------
@@ -1106,17 +1271,25 @@ pub fn context_menu(x: i32) {
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
 pub fn close() {
     let h = FH.replace(null_mut());
+    let from_top = MENU_ANCHOR.take().is_some();
     FLY.set(None);
+    clear_loose_exes();
     if h.is_null() {
         return;
     }
+    release_paint_resources(h);
     unsafe {
         repaint_bar(); // the search pill drops the typed text
         kill_ghost();
-        GHOST.set((h, now_ms(), FIN.get()));
+        if !animate_ui(){DestroyWindow(h);return;}
+        GHOST_FROM_TOP.set(from_top);
+        let mut bounds:RECT=zeroed();
+        let origin=if GetWindowRect(h,&mut bounds)!=0 {(bounds.left,bounds.top)} else {FIN.get()};
+        CLOSE_ALPHA.set(LIVE_ALPHA.get());
+        GHOST.set((h, now_ms(), origin));
         KillTimer(h, 1);
         KillTimer(h, 2);
-        SetTimer(h, 3, 15, None);
+        if SetTimer(h,3,render_profile().frame_ms(),None)==0 {kill_ghost();}
     }
 }
 
@@ -1138,20 +1311,32 @@ unsafe fn anim_step(hw: HWND) {
     let now = now_ms();
     let (g, gt0, gpos) = GHOST.get();
     if hw == g {
-        let t = (now.saturating_sub(gt0) as f32 / 150.0).min(1.0);
-        let q = t * t;
-        SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * 255.0) as u8, LWA_ALPHA);
-        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + (q * sc(10) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if !animate_ui(){kill_ghost();return;}
+        let duration = if dock() { 140.0 } else { 150.0 };
+        let t = (now.saturating_sub(gt0) as f32 / duration).min(1.0);
+        let q = if dock() { ease(t) } else { t*t };
+        SetLayeredWindowAttributes(hw, 0, ((1.0 - q) * CLOSE_ALPHA.get() as f32) as u8, LWA_ALPHA);
+        SetWindowPos(hw, null_mut(), gpos.0, gpos.1 + slide_offset(q, sc(10), GHOST_FROM_TOP.get()), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / 220.0).min(1.0);
-        let p = 1.0 - (1.0 - t).powi(3);
-        SetLayeredWindowAttributes(hw, 0, (p * 255.0) as u8, LWA_ALPHA);
+        let age = now.saturating_sub(T0.get()) as f32;
+        let quick = FLY.get() == Some(Kind::Quick);
+        let (alpha,remaining,done) = if !animate_ui() { (1.0,0.0,true) }
+            else if dock() { visual::panel_entry(age,quick) }
+            else {
+                let t=(age/220.0).min(1.0);
+                let rest=(1.0-t).powi(3);
+                (1.0-rest,rest,t>=1.0)
+            };
+        let opacity=(alpha*255.0).round() as u8;
+        if LIVE_ALPHA.replace(opacity)!=opacity {
+            SetLayeredWindowAttributes(hw,0,opacity,LWA_ALPHA);
+        }
         let (x, y) = FIN.get();
-        SetWindowPos(hw, null_mut(), x, y + ((1.0 - p) * sc(14) as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if t >= 1.0 {
+        SetWindowPos(hw, null_mut(), x, y + slide_offset(remaining, sc(14), MENU_ANCHOR.get().is_some()), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if done {
             KillTimer(hw, 3);
         }
     } else {
@@ -1194,15 +1379,37 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     let (w, h) = (sc(size(k).0), sc(size(k).1));
     let x = if k == Kind::Start { (bar.left + bar.right - w) / 2 } else { bar.right - w - sc(8) };
     let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h };
+    MENU_ANCHOR.set(None); // secondary monitor retains its own positioning path
     FIN.set((x, y));
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + sc(14), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 pub fn toggle(k: Kind) {
+    toggle_at(k, None);
+}
+
+/// Top menu strip opens existing panels next to the clicked control.
+pub(super) fn toggle_from_menu(k: Kind, anchor: RECT) {
+    let (dk, t) = DEACT.replace((None, 0));
+    if dk == Some(k) && unsafe { now_ms() }.saturating_sub(t) < 400 { return; }
+    toggle_at(k, Some(anchor));
+}
+
+fn slide_offset(progress: f32, distance: i32, from_top: bool) -> i32 {
+    let delta = (progress.clamp(0.0, 1.0) * distance.max(0) as f32) as i32;
+    if from_top { -delta } else { delta }
+}
+
+fn menu_position(anchor: RECT, w: i32, screen_w: i32, gap: i32, start: bool) -> (i32, i32) {
+    let left = if start { anchor.left } else { anchor.right - w };
+    (left.clamp(gap, (screen_w - w - gap).max(gap)), anchor.bottom + gap)
+}
+
+fn toggle_at(k: Kind, anchor: Option<RECT>) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
-    if FLY.get() == Some(k) && unsafe { IsWindow(FH.get()) } != 0 {
+    if FLY.get() == Some(k) && MENU_ANCHOR.get().is_some() == anchor.is_some() && unsafe { IsWindow(FH.get()) } != 0 {
         return close();
     }
     // No debounce here: a Win press right after the panel closed (or while it is still fading out) must open it. The bar is
@@ -1215,6 +1422,11 @@ pub fn toggle(k: Kind) {
         SELALL.set(false);
         SCROLL.set(0);
         SEL.set(0);
+        DISPLAYED.set(std::rc::Rc::new(Vec::new()));
+        DISPLAY_REV.set(0);
+        START_IDLE.set(0);
+        DISPLAY_QUERY.set(String::new());
+        APP_HITS.with_borrow_mut(|v|v.clear());
         PASS.set(None);
         NOTE.set(String::new());
         CONFIRM.set(-1);
@@ -1250,8 +1462,14 @@ pub fn toggle(k: Kind) {
         // min/max, not clamp: a page taller than the screen (the bar page at 150 %) made clamp panic and the menu never
         // showed on a side bar (#271)
         let fy = if vert() && k == Kind::Menu { (MENU_X.get() - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(8)).max(sc(8)) } else { pop_y(h) }; // above the bar (below it at the top of the screen)
-        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy + sc(14), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-        SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
+        let (x, fy) = anchor.map(|a| menu_position(a, w, sw, sc(8), k == Kind::Start)).unwrap_or((x, fy));
+        let animated=animate_ui();
+        let offset=if animated{slide_offset(1.0,sc(14),anchor.is_some())}else{0};
+        let hw = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, class.as_ptr(), null(), WS_POPUP, x, fy+offset, w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+        if hw.is_null() { return; }
+        MENU_ANCHOR.set(anchor);
+        LIVE_ALPHA.set(if animated{0}else{255});
+        SetLayeredWindowAttributes(hw,0,LIVE_ALPHA.get(),LWA_ALPHA);
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);
@@ -1266,15 +1484,34 @@ pub fn toggle(k: Kind) {
         FLY.set(Some(k));
         ShowWindow(hw, SW_SHOW);
         force_fg(hw);
-        SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, 15, None);
+        // Window creation and focus can take time; count the entry only
+        // once the visible host is ready, and do not arm a closed panel.
+        if FH.get()!=hw || IsWindow(hw)==0{return;}
+        T0.set(now_ms());
+        SetTimer(hw,1,1000,None);
+        if animated && SetTimer(hw,3,render_profile().frame_ms(),None)==0 {
+            LIVE_ALPHA.set(255);
+            SetLayeredWindowAttributes(hw,0,255,LWA_ALPHA);
+            SetWindowPos(hw,null_mut(),x,fy,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        }
     }
 }
 
 // ---------- actions ----------
 
+fn slider_bounds(left:i32,right:i32,padding:i32)->(i32,i32){
+    let pad=padding.max(0).min((right.saturating_sub(left).max(1)-1)/2);
+    let l=left.saturating_add(pad);
+    (l,right.saturating_sub(pad).max(l.saturating_add(1)))
+}
+
+fn slider_fraction(x:i32,left:i32,right:i32)->f32{
+    ((x.saturating_sub(left)) as f32/right.saturating_sub(left).max(1) as f32).clamp(0.0,1.0)
+}
+
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
-    let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
+    let (left,right)=slider_bounds(rect.left,rect.right,sc(10));
+    let f=slider_fraction(x,left,right);
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
     } else {
@@ -1297,10 +1534,15 @@ unsafe fn wifi_radio_wlan(on: bool) {
 
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
 unsafe fn launch(i: usize) -> bool {
-    let Some(app) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).cloned()) else { return false };
+    let Some(app)=displayed_app(i) else {return false};
+    launch_app(&app)
+}
+
+unsafe fn launch_app(app:&(String,Vec<u16>))->bool {
     if let Some(g) = wstr(&app.1).strip_prefix(GROUP) {
         let mut open = OPEN_GROUP.lock().unwrap();
         *open = if *open == g { String::new() } else { g.to_string() };
+        APP_REV.fetch_add(1,Relaxed);
         InvalidateRect(FH.get(), null(), 0);
         return false; // the panel stays
     }
@@ -1313,7 +1555,8 @@ unsafe fn launch(i: usize) -> bool {
 
 /// Right-click menu of a Start app: open, open as administrator, show the shortcut's folder.
 unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
-    let Some(lnk) = filtered().get(i).and_then(|&ai| APPS.lock().unwrap().get(ai).map(|a| a.1.clone())) else { return };
+    let Some(app)=displayed_app(i) else {return};
+    let lnk=app.1.clone();
     let m = CreatePopupMenu();
     let path = wstr(&lnk);
     if path.starts_with(GROUP) {
@@ -1338,7 +1581,7 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
     let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
     DestroyMenu(m);
     match cmd {
-        1 => _ = launch(i),
+        1 => _ = launch_app(&app),
         2 => {
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
@@ -1362,7 +1605,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             SetCapture(FH.get());
             slide(a, x, rect);
         }
-        Act::WifiMore => toggle(Kind::Wifi),
+        Act::WifiMore => toggle_at(Kind::Wifi, MENU_ANCHOR.get()),
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -1530,20 +1773,73 @@ pub use winrust_common::power::sleep_now;
 
 // ---------- painting ----------
 
+thread_local! {
+    static PAINT_BUFFER: RefCell<Option<(HWND,FrameBuffer)>> = const {RefCell::new(None)};
+    static PAINT_FONTS: RefCell<Option<(HWND,u64,FlyFonts)>> = const {RefCell::new(None)};
+}
+
+struct FlyFonts([HFONT;9]);
+impl Drop for FlyFonts {
+    fn drop(&mut self){unsafe{for f in self.0 {if !f.is_null(){DeleteObject(f);}}}}
+}
+
+/// Drop only the specified panel's resources: the closing ghost must not
+/// discard a newly opened panel's buffer or fonts.
+fn release_paint_resources(hw:HWND){
+    PAINT_BUFFER.with_borrow_mut(|slot|{if slot.as_ref().is_some_and(|(owner,_)|*owner==hw){*slot=None;}});
+    PAINT_FONTS.with_borrow_mut(|slot|{if slot.as_ref().is_some_and(|(owner,_,_)|*owner==hw){*slot=None;}});
+}
+unsafe fn panel_frame(hw:HWND,wdc:HDC,w:i32,h:i32)->Option<FrameBuffer>{
+    let cached=PAINT_BUFFER.take();
+    if let Some((owner,buffer))=cached {
+        if owner==hw && buffer.matches(w,h,false){return Some(buffer);}
+    }
+    FrameBuffer::new(wdc,w,h,false)
+}
+unsafe fn panel_fonts(hw:HWND)->(u64,FlyFonts){
+    let key=key_of((ui_face(),winrust_common::style::icon_face(),sc(13),SCALE.get().to_bits()));
+    if let Some((owner,previous,fonts))=PAINT_FONTS.take(){
+        if owner==hw && previous==key{return (key,fonts);}
+    }
+    let (face,gface)=(wide(ui_face()),wide(winrust_common::style::icon_face()));
+    let font=|f:&[u16],px:i32,wt:i32|CreateFontW(-sc(px),0,0,0,wt,0,0,0,1,0,0,5,0,f.as_ptr());
+    (key,FlyFonts([font(&face,13,400),font(&face,12,400),font(&gface,16,400),font(&face,15,600),font(&face,34,600),font(&face,13,600),font(&face,18,700),font(&gface,11,400),font(&face,12,600)]))
+}
+
 /// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
+    let (l,rr)=slider_bounds(rc.left,rc.right,sc(10));
+    let (m,th)=((rc.top+rc.bottom)/2,sc(if dock(){5}else{3}).max(1));
     fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
-    let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
-    fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
+    let x=l+((rr-l) as f32*frac.clamp(0.0,1.0)).round() as i32;
+    if x>l{fill(dc,RECT{left:l,top:m-th,right:x,bottom:m+th},pal().accent,(2*th).min(x-l));}
     let kr = sc(10);
     fill(dc, RECT { left: x - kr - 1, top: m - kr, right: x + kr + 1, bottom: m + kr + sc(2) }, mix(card(), 0, 0.22), 2 * kr + 2);
     fill(dc, RECT { left: x - kr, top: m - kr, right: x + kr, bottom: m + kr }, if style().light() { rgb(255, 255, 255) } else { mix(pal().text, card(), 0.04) }, 2 * kr);
 }
 
+/// Shared material for Dock-mode flyout cards and their hover backgrounds.
+fn tile_material(base:u32)->u32 {
+    if !dock(){return base;}
+    let q=render_profile().glass_detail();
+    if q==0.0 {return base;}
+    let tint=glass_tile_color(base,pal().bg);
+    winrust_common::visual_material::glass_body(mix(base,tint,q),pal().accent,0.35,q)
+}
+
 /// A raised rounded surface: a hairline edge (a soft shadow on the light style) around `base`.
 unsafe fn surface(dc: HDC, rc: RECT, base: u32, rad: i32) {
     let light = style().light();
+    if dock() {
+        // Port of WacOS MIT clear tile material, preblended onto our existing GDI surface.
+        let q=render_profile().glass_detail();
+        if q==0.0 {fill(dc,rc,base,rad);return;}
+        let tile=tile_material(base);
+        let edge=winrust_common::visual_material::dock_glass_rim(base,0.35,true,q);
+        fill(dc,rc,mix(base,edge,q),rad);
+        fill(dc,inset(rc,1),tile,(rad-2).max(0));
+        return;
+    }
     if light {
         fill(dc, RECT { top: rc.top + sc(1), bottom: rc.bottom + sc(2), ..rc }, mix(pal().bg, pal().dim, 0.16), rad);
     }
@@ -1561,16 +1857,23 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
-    fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
-    fill(dc, inset(cr, 1), pal().bg, sc(16));
-    winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
+    if wdc.is_null() || cr.right<=0 || cr.bottom<=0 {
+        KillTimer(hw,2);
+        EndPaint(hw,&ps);
+        return;
+    }
+    let frame=panel_frame(hw,wdc,cr.right,cr.bottom);
+    let dc=frame.as_ref().map_or(wdc,|b|b.dc);
+    let q=render_profile().glass_detail();
+    let panel_edge=if dock(){mix(pal().line,winrust_common::visual_material::dock_glass_rim(pal().bg,0.35,true,q),q)}
+        else if style().light(){mix(pal().bg,pal().dim,0.3)}else{mix(pal().bg,pal().text,0.12)};
+    fill(dc,cr,panel_edge,sc(16));
+    let panel=if dock(){winrust_common::visual_material::glass_body(pal().bg,pal().accent,0.5,q)}else{pal().bg};
+    fill(dc,inset(cr,1),panel,sc(16));
+    if !dock(){winrust_common::style::backdrop(dc,inset(cr,1),sc(100) as f32/100.0);}
     SetBkMode(dc, TRANSPARENT as i32);
-    let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
-    let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-    let (f_txt, f_small, f_glyph, f_title, f_big) = (font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600));
-    let (f_semi, f_head, f_gs, f_label) = (font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600));
+    let (font_key,fonts)=panel_fonts(hw);
+    let [f_txt,f_small,f_glyph,f_title,f_big,f_semi,f_head,f_gs,f_label]=fonts.0;
     let card = card();
     let of = SelectObject(dc, f_txt);
     let (w, h) = size(k);
@@ -1582,6 +1885,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
 
     match k {
         Kind::Quick => {
+            if dock() {
+                SelectObject(dc, f_head);
+                text(dc, "Control Center", r(16, 10, w - 16, 42), pal().text, DT_LEFT);
+            }
             let rs = rects(k);
             let q = WIFI.get();
             let ssid = NETS.with_borrow(|n| n.iter().find(|n| n.connected).map(|n| n.ssid.clone()));
@@ -1625,8 +1932,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
                 let on = states[i];
                 let base = if on { mix(card, pal().accent, 0.12) } else { card };
-                surface(dc, full, base, sc(18));
-                g(Act::Tile(i as u8), inset(full, 1), base, mix(base, pal().text, 0.05), sc(16));
+                surface(dc, full, base, sc(if dock() { 24 } else { 18 }));
+                let inner=tile_material(base);
+                g(Act::Tile(i as u8), inset(full, 1), inner, mix(inner, pal().text, 0.05), sc(if dock() { 22 } else { 16 }));
                 // the round icon badge: lit in the accent when on
                 let badge = r(tl + 12, tt + 12, tl + 44, tt + 44);
                 fill(dc, badge, if on { pal().accent } else { mix(card, pal().text, 0.08) }, sc(32));
@@ -1645,16 +1953,16 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(dc, "\u{E76C}", mr, pal().dim, DT_CENTER);
                 }
                 SelectObject(dc, f_label);
-                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 102, tt + 62), pal().text, DT_LEFT);
+                text(dc, label.as_str(), r(tl + 12, tt + 46, tl + 98, tt + 62), pal().text, DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
                 if !sub.is_empty() {
                     SelectObject(dc, f_small);
-                    text(dc, sub, r(tl + 12, tt + 61, tl + 100, tt + 75), pal().dim, DT_LEFT);
+                    text(dc, sub, r(tl + 12, tt + 61, tl + 98, tt + 75), pal().dim, DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
                 }
             }
             // sliders sit together on one card
             let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
-            let mut y = SL_TOP;
+            surface(dc, r(16, slider_top() - 4, w - 16, slider_top() + 4 + 44 * n), card, sc(if dock() { 24 } else { 18 }));
+            let mut y = slider_top();
             let b = BRIGHT.load(Relaxed);
             if b >= 0 {
                 SelectObject(dc, f_glyph);
@@ -2010,6 +2318,12 @@ unsafe fn paint(hw: HWND, k: Kind) {
             });
         }
         Kind::Start => {
+            refresh_displayed();
+            let count=DISPLAYED.with_borrow(|v|v.len());
+            let capacity=visible_apps(launchpad());
+            let offset=visible_offset(SCROLL.get(),count,capacity);
+            SCROLL.set(offset);
+            SEL.set(scroll_selection(SEL.get(),offset,count,capacity));
             surface(dc, r(20, 20, w - 20, 56), card, sc(36));
             SelectObject(dc, f_glyph);
             text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
@@ -2046,7 +2360,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 SelectObject(dc, f_txt);
                 text(dc, "›", RECT { left: sr.right - sc(36), right: sr.right - sc(12), ..sr }, pal().dim, DT_CENTER);
             }
-            let f = filtered();
+            let f=DISPLAYED.with_borrow(|v|v.clone());
             if f.is_empty() {
                 if q.is_empty() {
                     text(dc, t!("Здесь пока пусто", "Nothing here yet", ja: "まだ何もありません", pt: "Nada aqui ainda", zh: "这里还什么都没有"), r(24, list_y(), w - 24, list_y() + 30), pal().text, DT_LEFT);
@@ -2057,18 +2371,39 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 }
             }
             let rs = rects(k);
-            let apps = APPS.lock().unwrap();
+            let grid=launchpad();
+            APP_HITS.set(rs.iter().filter_map(|(r,a)| if let Act::App(i)=a {Some((*r,*i))}else{None}).collect());
             for (rc, a) in &rs {
                 match *a {
                     Act::App(i) => {
-                        // the list is reloaded on a background thread: an index from a moment ago may be gone
-                        let Some(app) = f.get(i).and_then(|&ai| apps.get(ai)) else { continue };
+                        // The same owned result is used for painting and activation.
+                        let Some(app)=f.get(i) else {continue};
                         // the row that was just pinned pulses in the accent colour for a moment
                         let pulse = JUST.with_borrow(|j| {
                             let age = now_ms().saturating_sub(j.1) as f32 / 1200.0;
                             if age < 1.0 && !j.0.is_empty() && app.1 == wide(&j.0) { (1.0 - age) * (1.0 - age) } else { 0.0 }
                         });
                         let sel = i == SEL.get(); // what Enter opens
+                        if grid {
+                            let base=if sel {winrust_common::visual_material::selection(panel,pal().accent)} else {panel};
+                            if pulse>0.0 { BUSY.set(true); }
+                            if sel || pulse>0.0 { fill(dc,*rc,mix(base,pal().accent,0.45*pulse),sc(14)); }
+                            g(*a,*rc,base,mix(base,pal().text,0.09),sc(14));
+                            let cx=(rc.left+rc.right)/2;
+                            let sz=sc(44).min((rc.right-rc.left-sc(12)).max(1));
+                            let icon=app_icon(&app.1,sz);
+                            let iy=rc.top+sc(10);
+                            if wstr(&app.1).starts_with(GROUP) || icon.is_null() {
+                                SelectObject(dc,if wstr(&app.1).starts_with(GROUP){f_glyph}else{f_title});
+                                text(dc,if wstr(&app.1).starts_with(GROUP) {"\u{E8B7}"} else {"\u{25A0}"},RECT {left:cx-sz/2,top:iy,right:cx+sz/2,bottom:iy+sz},pal().accent,DT_CENTER);
+                            } else {
+                                DrawIconEx(dc,cx-sz/2,iy,icon,sz,sz,0,null_mut(),DI_NORMAL);
+                            }
+                            SelectObject(dc,f_small);
+                            text(dc,&app.0,RECT {left:rc.left+sc(4),top:rc.top+sc(59),right:rc.right-sc(4),bottom:rc.bottom-sc(3)},pal().text,DT_CENTER);
+                            SelectObject(dc,f_txt);
+                            continue;
+                        }
                         if pulse > 0.0 || sel {
                             BUSY.set(BUSY.get() || pulse > 0.0);
                             fill(dc, *rc, mix(if sel { mix(pal().bg, pal().accent, 0.14) } else { pal().bg }, pal().accent, 0.45 * pulse), sc(8));
@@ -2077,12 +2412,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         if sel {
                             fill(dc, RECT { left: rc.left, top: rc.top + sc(10), right: rc.left + sc(3), bottom: rc.bottom - sc(10) }, pal().accent, sc(3));
                         }
-                        let ic = ICONS.with_borrow_mut(|m| {
-                            *m.entry(app.1.clone()).or_insert_with(|| {
-                                let t = lnk_target(&app.1);
-                                lnk_icon(&app.1, &t)
-                            })
-                        });
+                        let ic=app_icon(&app.1,icon_px());
                         let id = wstr(&app.1);
                         let folder = id.strip_prefix(GROUP);
                         if folder.is_some() {
@@ -2114,22 +2444,22 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 2 => t!("Нажмите ещё раз для перезагрузки", "Click again to restart", ja: "もう一度クリックで再起動", pt: "Clique de novo para reiniciar", zh: "再次点击以重启").to_string(),
                 3 => t!("Нажмите ещё раз для выключения", "Click again to shut down", ja: "もう一度クリックでシャットダウン", pt: "Clique de novo para desligar", zh: "再次点击以关机").to_string(),
                 _ if !note.is_empty() => note,
+                _ if grid => format!("Launchpad  ·  {} / {}", (SCROLL.get()+visible_apps(true)).min(f.len()), f.len()),
                 _ => std::env::var("USERNAME").unwrap_or_default(),
             };
             text(dc, &hint, r(24, h - 52, w - 200, h - 12), pal().dim, DT_LEFT);
         }
     }
 
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    for f in [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_gs, f_label] {
-        DeleteObject(f);
+    if !of.is_null() && of as isize != -1 {SelectObject(dc,of);}
+    let live=FH.get()==hw && IsWindowVisible(hw)!=0;
+    if let Some(frame)=frame {
+        BitBlt(wdc,0,0,cr.right,cr.bottom,dc,0,0,SRCCOPY);
+        if live {PAINT_BUFFER.set(Some((hw,frame)));}
     }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hw, 2, 16, None); // next animation frame
+    if live && fonts.0.iter().all(|f|!f.is_null()) {PAINT_FONTS.set(Some((hw,font_key,fonts)));}
+    if BUSY.get() && live {
+        SetTimer(hw, 2, render_profile().frame_ms(), None); // next animation frame
     } else {
         KillTimer(hw, 2);
     }
@@ -2139,6 +2469,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg==WM_NCDESTROY {release_paint_resources(hw);if FH.get()==hw{clear_loose_exes();}}
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
         return 0;
@@ -2171,9 +2502,16 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_DROPFILES => on_files(hw, wp as HDROP),
         WM_TIMER if wp == 2 => {
-            InvalidateRect(hw, null(), 0);
+            if IsWindowVisible(hw)==0 {KillTimer(hw,2);release_paint_resources(hw);}else{InvalidateRect(hw,null(),0);}
         }
         WM_TIMER => {
+            if k==Kind::Start {
+                // Keep the normal timer, but avoid repainting an unchanged
+                // grid. Periodic safety repaint covers theme/status changes.
+                let quiet=START_IDLE.get().saturating_add(1);
+                if !start_dirty() && quiet<10 {START_IDLE.set(quiet);return 0;}
+                START_IDLE.set(0);
+            }
             if k == Kind::Cal {
                 crate::notif::refresh();
             }
@@ -2182,7 +2520,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let (w, h) = (sc(size(k).0), sc(size(k).1));
                 // the panel hangs above the bar: keep its bottom edge where it is and grow / shrink upward
                 let (x, _) = FIN.get();
-                let y = pop_y(h);
+                let y = MENU_ANCHOR.get().map(|a| a.bottom + sc(8)).unwrap_or_else(|| pop_y(h));
                 FIN.set((x, y));
                 SetWindowPos(hw, null_mut(), x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
@@ -2272,18 +2610,28 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let up = (wp >> 16) as i16 > 0;
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
-                Kind::Start => SCROLL.set(if up { SCROLL.get().saturating_sub(2) } else { (SCROLL.get() + 2).min(filtered().len().saturating_sub(ROWS)) }),
+                Kind::Start => {
+                    let grid=launchpad();
+                    let step=if grid {GRID_COLS} else {2};
+                    let n=DISPLAYED.with_borrow(|v|v.len());
+                    let capacity=visible_apps(grid);
+                    let proposed=if up {SCROLL.get().saturating_sub(step)} else {SCROLL.get().saturating_add(step)};
+                    let offset=visible_offset(proposed,n,capacity);
+                    SCROLL.set(offset);
+                    SEL.set(scroll_selection(SEL.get(),offset,n,capacity));
+                }
                 _ => {}
             }
             InvalidateRect(hw, null(), 0);
         }
-        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize) => {
+        WM_KEYDOWN if k == Kind::Start && (wp == VK_DOWN as usize || wp == VK_UP as usize || (launchpad() && (wp == VK_LEFT as usize || wp == VK_RIGHT as usize))) => {
             // arrows move the row Enter opens; the list scrolls to keep it in view
-            let n = filtered().len();
-            if n > 0 {
-                let s = if wp == VK_DOWN as usize { (SEL.get() + 1).min(n - 1) } else { SEL.get().saturating_sub(1) };
+            let n=DISPLAYED.with_borrow(|v|v.len());
+            if n>0 {
+                let grid=launchpad();
+                let s=selection_step(SEL.get(),n,wp as u16,grid);
                 SEL.set(s);
-                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(ROWS)));
+                SCROLL.set(SCROLL.get().min(s).max((s + 1).saturating_sub(visible_apps(grid))));
                 InvalidateRect(hw, null(), 0);
             }
         }
@@ -2296,6 +2644,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     PASS.set(None);
                 } else if k == Kind::Start && QUERY.with_borrow(|q| !q.is_empty()) {
                     QUERY.set(String::new()); // Esc clears the search first, the next one closes
+                    clear_loose_exes();
                     SCROLL.set(0);
                     SEL.set(0);
                 } else {
@@ -2355,7 +2704,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     });
                     SCROLL.set(0);
                     SEL.set(0);
-                    find_loose_exes(hw);
+                    find_loose_exes();
                 }
             }
             InvalidateRect(hw, null(), 0);
@@ -2454,5 +2803,152 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod menu_anchor_tests {
+    use super::*;
+    #[test]
+    fn positions_start_left_and_controls_right() {
+        let r = RECT { left: 0, top: 0, right: 68, bottom: 28 };
+        assert_eq!(menu_position(r, 560, 1920, 8, true), (8, 36));
+        let r = RECT { left: 1512, top: 0, right: 1716, bottom: 28 };
+        assert_eq!(menu_position(r, 360, 1920, 8, false), (1356, 36));
+        let r = RECT { left: 1800, top: 0, right: 1920, bottom: 28 };
+        assert_eq!(menu_position(r, 330, 1920, 8, false), (1582, 36));
+    }
+    #[test]
+    fn slide_direction_and_endpoints() {
+        assert_eq!(slide_offset(1.0, 14, true), -14);
+        assert_eq!(slide_offset(1.0, 14, false), 14);
+        assert_eq!(slide_offset(0.0, 14, true), 0);
+    }
+}
+
+#[cfg(test)]
+mod launchpad_tests {
+    use super::*;
+    #[test]
+    fn grid_cells_stay_inside_content_and_are_disjoint() {
+        for top in [66,128] {
+            let cells:Vec<_>=(0..visible_apps(true)).map(|i| app_bounds(560,top,i,true)).collect();
+            assert_eq!(cells.len(),20);
+            for (i,&(l,t,r,b)) in cells.iter().enumerate() {
+                assert!(l>=16 && r<=544 && t>=top && b<588 && r>l && b>t);
+                for &(x,y,xx,yy) in cells.iter().skip(i+1) { assert!(r<=x || xx<=l || b<=y || yy<=t); }
+            }
+        }
+        assert_eq!(app_bounds(560,128,0,false),(12,128,548,168));
+    }
+    #[test]
+    fn keyboard_moves_by_column_or_row() {
+        assert_eq!(selection_step(2,30,VK_DOWN,true),7);
+        assert_eq!(selection_step(7,30,VK_UP,true),2);
+        assert_eq!(selection_step(7,30,VK_RIGHT,true),8);
+        assert_eq!(selection_step(29,30,VK_DOWN,true),29);
+        assert_eq!(selection_step(2,30,VK_DOWN,false),3);
+    }
+}
+
+#[cfg(test)]
+mod result_stability_tests {
+    use super::*;
+    #[test]
+    fn stale_scroll_is_bounded_after_catalog_shrinks() {
+        assert_eq!(visible_offset(80,3,20),0);
+        assert_eq!(scroll_selection(80,80,3,20),2);
+        assert_eq!(scroll_selection(5,80,0,20),0);
+        assert_eq!(scroll_selection(2,20,30,20),10);
+    }
+    #[test]
+    fn displayed_app_owns_identity_and_rejects_unpainted_query() {
+        QUERY.set("a".into());
+        DISPLAY_QUERY.set("a".into());
+        let original=("App A".to_string(),vec![65,0]);
+        DISPLAYED.set(std::rc::Rc::new(vec![original.clone()]));
+        assert_eq!(displayed_app(0),Some(original));
+        QUERY.set("b".into());
+        assert_eq!(displayed_app(0),None);
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn result_cache_invalidates_on_revision_or_query_change() {
+        assert!(!results_dirty(10,10,"app","app"));
+        assert!(results_dirty(11,10,"app","app"));
+        assert!(results_dirty(10,10,"app2","app"));
+        assert!(results_dirty(1,0,"",""));
+    }
+}
+
+#[cfg(test)]
+mod panel_resource_tests {
+    use super::*;
+    #[test]
+    fn cached_panel_resources_are_owner_scoped() {
+        unsafe {
+            let screen=GetDC(null_mut());
+            assert!(!screen.is_null());
+            // Opaque keys only: no calls are made against these window handles.
+            let owner=1usize as HWND;
+            let other=2usize as HWND;
+            let first=panel_frame(owner,screen,64,32).unwrap();
+            let bitmap=first.bitmap;
+            PAINT_BUFFER.set(Some((owner,first)));
+            release_paint_resources(other);
+            let second=panel_frame(owner,screen,64,32).unwrap();
+            assert_eq!(second.bitmap,bitmap);
+            PAINT_BUFFER.set(Some((owner,second)));
+            let (key,fonts)=panel_fonts(owner);
+            assert!(fonts.0.iter().all(|f|!f.is_null()));
+            let handles=fonts.0;
+            PAINT_FONTS.set(Some((owner,key,fonts)));
+            let (key,reused)=panel_fonts(owner);
+            assert_eq!(reused.0,handles);
+            PAINT_FONTS.set(Some((owner,key,reused)));
+            release_paint_resources(owner);
+            assert!(PAINT_BUFFER.with_borrow(|s|s.is_none()));
+            assert!(PAINT_FONTS.with_borrow(|s|s.is_none()));
+            ReleaseDC(null_mut(),screen);
+        }
+    }
+}
+
+#[cfg(test)]
+mod loose_search_tests {
+    use super::*;
+    #[test]
+    fn obsolete_generation_cannot_publish_or_pollute_catalog() {
+        let mut state=LooseSearch::default();
+        state.reset("old".into());let old=state.generation;
+        state.reset("new".into());let new=state.generation;
+        assert!(!state.publish(old,vec![("Old".into(),vec![1])]));
+        assert!(state.results.is_empty());
+        assert!(state.publish(new,(0..30).map(|n|(format!("App {n}"),vec![n])).collect()));
+        assert_eq!(state.results.len(),LOOSE_LIMIT);
+        state.reset(String::new());
+        assert!(state.results.is_empty());
+        assert!(!state.publish(new,vec![("Late".into(),vec![2])]));
+    }
+}
+
+#[cfg(test)]
+mod control_slider_tests {
+    use super::*;
+    #[test]
+    fn slider_endpoints_match_rendered_track(){
+        let (l,r)=slider_bounds(64,336,10);
+        assert_eq!((l,r),(74,326));
+        assert_eq!(slider_fraction(l,l,r),0.0);
+        assert_eq!(slider_fraction(r,l,r),1.0);
+        assert_eq!(slider_fraction(200,l,r),0.5);
+        assert_eq!(slider_fraction(0,l,r),0.0);
+        assert_eq!(slider_fraction(400,l,r),1.0);
+        let (l,r)=slider_bounds(0,1,10);
+        assert_eq!((l,r),(0,1));
     }
 }

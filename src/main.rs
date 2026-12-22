@@ -195,7 +195,18 @@ thread_local! { static SETTINGS: Cell<Option<usize>> = const { Cell::new(None) }
 thread_local! { static HOVER: Cell<Option<usize>> = const { Cell::new(None) }; }
 
 fn main() {
+    // The elevated launcher must not trust a caller-supplied target SID.
+    // Session detection sets this only after resolving the signed-in account.
+    unsafe { env::remove_var(i18n::reg::SID_ENV) };
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Err(error) = init_system_paths() {
+        if args.is_empty() {
+            unsafe { MessageBoxW(null_mut(), wide(&error).as_ptr(), wide("ArctaRust installer").as_ptr(), MB_OK | MB_ICONERROR) };
+        } else {
+            eprintln!("{error}");
+        }
+        std::process::exit(1);
+    }
     if !args.is_empty() {
         std::process::exit(cli(&args));
     }

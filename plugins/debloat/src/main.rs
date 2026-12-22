@@ -494,33 +494,8 @@ fn apply_updaters(log: &mut Log) -> Result<u32, String> {
     Ok(failed)
 }
 
-fn apply_defender(log: &mut Log) -> Result<u32, String> {
-    let have = defender_exclusions()?;
-    let paths: Vec<String> = defender_paths().into_iter().filter(|p| !have.contains(&p.to_lowercase())).collect();
-    let procs: Vec<&str> = DEF_PROCS.iter().copied().filter(|p| !have.contains(&p.to_lowercase())).collect();
-    if paths.is_empty() && procs.is_empty() {
-        println!("{}", t!("пропуск новых исключений нет", "skip   nothing new to exclude", ja: "スキップ 新しく除外するものはありません", pt: "ignorar nada novo para excluir", zh: "跳过   没有新的排除项"));
-        return Ok(0);
-    }
-    for p in &paths {
-        log.line(&format!("mpx|path|{p}"))?;
-    }
-    for p in &procs {
-        log.line(&format!("mpx|proc|{p}"))?;
-    }
-    let list = |v: &[&str]| v.iter().map(|s| psq(s)).collect::<Vec<_>>().join(",");
-    let mut cmd = "Add-MpPreference -ErrorAction Stop".to_string();
-    if !paths.is_empty() {
-        cmd += &format!(" -ExclusionPath {}", list(&paths.iter().map(String::as_str).collect::<Vec<_>>()));
-    }
-    if !procs.is_empty() {
-        cmd += &format!(" -ExclusionProcess {}", list(&procs));
-    }
-    let ok = ps(&cmd).0;
-    for p in paths.iter().map(String::as_str).chain(procs.iter().copied()) {
-        println!("{}", tf!("{0}  исключить {1}", "{0}  exclude {1}", ja: "{0}  除外 {1}", pt: "{0}  excluir {1}", zh: "{0}  排除 {1}", done(ok), p));
-    }
-    Ok(!ok as u32)
+fn apply_defender(_log: &mut Log) -> Result<u32, String> {
+    Err("Adding Microsoft Defender exclusions is disabled in this security patch.".into())
 }
 
 fn apply_dns(log: &mut Log) -> Result<u32, String> {
@@ -539,6 +514,9 @@ fn apply_dns(log: &mut Log) -> Result<u32, String> {
 }
 
 fn apply(g: Group) -> Result<(), String> {
+    if matches!(g, Group::Defender | Group::Vbs) {
+        return Err("Changing Defender exclusions or VBS protection is disabled in this security patch.".into());
+    }
     let path = undo_path(g);
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir).map_err(|e| tf!("не удалось создать {}: {e} (запустите от администратора)", "cannot create {}: {e} (run as admin)", ja: "{} を作成できません: {e} (管理者として実行してください)", pt: "não foi possível criar {}: {e} (execute como administrador)", zh: "无法创建 {}：{e}（请以管理员身份运行）", dir.display()))?;

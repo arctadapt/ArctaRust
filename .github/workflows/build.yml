@@ -1,29 +1,192 @@
-# Builds and tests pushes to main and pull requests. Only pushes to main retain the installer artifact.
-name: build
+name: WinRust QA build (security UNVERIFIED)
 on:
   push:
-    branches: [main]
+    branches: [security-patch, next-gen-ui]
   pull_request:
-
+    branches: [security-patch, next-gen-ui]
+permissions:
+  contents: read
 jobs:
-  build:
-    runs-on: windows-latest
+  dependency-audit:
+    name: RustSec dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          workspaces: |
-            .
-            plugins/rust-search
-      - name: Build all (plugins, payload, installer)
-        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+          persist-credentials: false
+      - name: Install pinned RustSec audit tool
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit built workspace dependencies
+        run: cargo audit --file Cargo.lock
+      - name: Audit separately built Rust Search dependencies
+        if: ${{ !cancelled() }}
+        run: cargo audit --file plugins/rust-search/Cargo.lock
+  build:
+    name: Build and test (security UNVERIFIED)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify legacy publishing entry points fail closed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $guards = @{
+            'scripts/release.ps1' = 'ArctaRust release is disabled until a fork-specific release pipeline is reviewed and approved.'
+            'scripts/publish.ps1' = 'ArctaRust legacy publisher is disabled; review and commit changes explicitly.'
+          }
+          foreach ($path in $guards.Keys) {
+            $tokens = $null
+            $errors = $null
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $path), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) { throw "PowerShell parse error in $path" }
+            $statements = @($ast.EndBlock.Statements)
+            if ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock -or $ast.CleanBlock -or
+                $ast.UsingStatements.Count -gt 0 -or $ast.ScriptRequirements -or
+                $ast.ParamBlock.Attributes.Count -gt 0 -or $ast.EndBlock.Traps.Count -gt 0 -or
+                $statements.Count -ne 1 -or
+                $statements[0] -isnot [System.Management.Automation.Language.ThrowStatementAst] -or
+                $statements[0].Extent.Text -cne ("throw '" + $guards[$path] + "'")) {
+              throw "Legacy publishing entry point is not a fail-closed stub: $path"
+            }
+            foreach ($parameter in $ast.ParamBlock.Parameters) {
+              if ($parameter.DefaultValue -or @($parameter.Attributes | Where-Object {
+                $_ -isnot [System.Management.Automation.Language.TypeConstraintAst] -or
+                $_.TypeName.FullName -notin @('string', 'switch')
+              }).Count -gt 0) {
+                throw "Unexpected parameter behavior in $path"
+              }
+            }
+            Write-Output "Fail-closed entry point verified: $path"
+          }
+      - name: Build original plugins and patched installer from locked source
+        shell: pwsh
+        run: |
+          & .\scripts\build-all.ps1
+      - name: Compile isolated alpha preview entry point
+        run: cargo check --locked -p topbar --features alpha-preview-only
       - name: Test workspace
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Test rust-search
-        run: cargo test
+        run: cargo test --locked
         working-directory: plugins/rust-search
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
+      - name: Build separate visual preview
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release -p topbar --features alpha-preview-only --target-dir target/alpha-preview
+          if ($LASTEXITCODE -ne 0) { throw 'Preview build failed' }
+          New-Item -ItemType Directory -Path alpha-review -ErrorAction Stop | Out-Null
+          Copy-Item -LiteralPath target/alpha-preview/release/topbar.exe -Destination alpha-review/ArctaRust-Visual-Preview.exe
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ArctaRust-Visual-Preview.exe" | Set-Content -LiteralPath alpha-review/ArctaRust-Visual-Preview.exe.sha256 -Encoding ascii
+          @(
+            "Source commit: $env:GITHUB_SHA"
+            'Scope: isolated synthetic visual presenter, not the full shell.'
+            'Security status: UNVERIFIED. No antivirus scan or interactive runtime approval.'
+            'For independent security review only. Not approved for installation or distribution.'
+          ) | Set-Content -LiteralPath alpha-review/REVIEW.txt -Encoding utf8
+          Write-Output "Preview executable SHA-256: $hash"
+      - name: Verify embedded preview execution level
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $mt = Get-ChildItem -LiteralPath $sdkBin -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64/mt.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $mt) { throw 'Windows SDK manifest tool not found' }
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $manifestPath = Join-Path $env:RUNNER_TEMP ('preview-' + [guid]::NewGuid().ToString() + '.manifest')
+          try {
+            & $mt -nologo "-inputresource:$exe;#1" "-out:$manifestPath"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+              throw 'Preview manifest extraction failed'
+            }
+            $xml = [System.Xml.XmlDocument]::new()
+            $xml.XmlResolver = $null
+            $settings = [System.Xml.XmlReaderSettings]::new()
+            $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+            $settings.XmlResolver = $null
+            $reader = [System.Xml.XmlReader]::Create($manifestPath, $settings)
+            try { $xml.Load($reader) } finally { $reader.Dispose() }
+            $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+            $ns.AddNamespace('a', 'urn:schemas-microsoft-com:asm.v1')
+            $ns.AddNamespace('t', 'urn:schemas-microsoft-com:asm.v3')
+            $all = $xml.SelectNodes("//*[local-name()='requestedExecutionLevel']")
+            $level = $xml.SelectSingleNode('/a:assembly/t:trustInfo/t:security/t:requestedPrivileges/t:requestedExecutionLevel', $ns)
+            if ($all.Count -ne 1 -or $null -eq $level -or
+                $level.GetAttribute('level') -cne 'asInvoker' -or
+                $level.GetAttribute('uiAccess') -cne 'false') {
+              throw 'Preview must embed exactly one asInvoker execution level with uiAccess=false'
+            }
+            Write-Output 'Embedded preview manifest verified: asInvoker, uiAccess=false'
+          } finally {
+            Remove-Item -LiteralPath $manifestPath -Force -ErrorAction SilentlyContinue
+          }
+      - name: Verify preview rejects unsupported arguments
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path alpha-review/ArctaRust-Visual-Preview.exe).Path
+          $proc = Start-Process -FilePath $exe -ArgumentList '--invalid-preview-option' -PassThru
+          if (-not $proc.WaitForExit(10000)) {
+            $proc.Kill()
+            throw 'Preview did not exit on unsupported arguments'
+          }
+          if ($proc.ExitCode -ne 2) { throw "Unexpected preview exit code: $($proc.ExitCode)" }
+      - name: Retain isolated preview for security review only
+        id: alpha-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: WinRust
-          path: target/release/plugin-launcher.exe
+          name: ArctaRust-Visual-Preview-SECURITY-UNVERIFIED-${{ github.run_id }}-${{ github.run_attempt }}
+          path: alpha-review/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Record preview archive digest
+        shell: pwsh
+        env:
+          PREVIEW_DIGEST: ${{ steps.alpha-upload.outputs.artifact-digest }}
+        run: |
+          if ($env:PREVIEW_DIGEST -notmatch '^[a-fA-F0-9]{64}$') { throw 'Missing preview archive digest' }
+          "Preview archive SHA-256: $env:PREVIEW_DIGEST" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Record installer SHA-256 and QA status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = 'target/release/plugin-launcher.exe'
+          $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  plugin-launcher.exe" | Set-Content -LiteralPath "$file.sha256" -Encoding ascii
+          Write-Output "Executable SHA-256 (plugin-launcher.exe): $hash"
+          'Build and unit tests: PASSED. Security status: UNVERIFIED. No antivirus scan is performed by this workflow. Manual security review is required before installation or release.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "Executable SHA-256 (plugin-launcher.exe): $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain unverified candidate for security analysis only
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WinRust-SECURITY-UNVERIFIED-QA-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/release/plugin-launcher.exe
+            target/release/plugin-launcher.exe.sha256
+          if-no-files-found: error
+          retention-days: 3
+      - name: Record separate artifact archive digest
+        shell: pwsh
+        env:
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ARTIFACT_DIGEST -notmatch '^[a-fA-F0-9]{64}$') {
+            throw 'Missing or invalid artifact archive digest.'
+          }
+          $line = "Artifact archive SHA-256 (ZIP, not executable): $env:ARTIFACT_DIGEST"
+          Write-Output $line
+          $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

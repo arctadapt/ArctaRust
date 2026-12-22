@@ -3,7 +3,7 @@
 use super::*;
 use windows_sys::Win32::{
     Foundation::SIZE,
-    Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties},
+    Graphics::Dwm::{DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DwmIsCompositionEnabled, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties},
 };
 
 /// Card size and spacing before scaling (sc()).
@@ -75,14 +75,23 @@ unsafe fn load_card_icon(w: HWND) -> HICON {
 pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<isize> {
     let icons = wins.iter().map(|&w| load_card_icon(w)).collect();
     CARD_ICONS.with_borrow_mut(|all| { all.insert(host as usize, icons); });
+    let mut composition = 0;
+    let composed = DwmIsCompositionEnabled(&mut composition) == 0 && composition != 0;
     wins.iter().zip(rects).map(|(&w, r)| {
         let mut id = 0isize;
-        if IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
+        if !composed || IsIconic(w) != 0 || DwmRegisterThumbnail(host, w, &mut id) != 0 {
             return 0;
         }
         let mut src = SIZE { cx: 0, cy: 0 };
-        DwmQueryThumbnailSourceSize(id, &mut src);
+        if DwmQueryThumbnailSourceSize(id, &mut src) != 0 || src.cx <= 0 || src.cy <= 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let a = preview_area(r);
+        if a.right <= a.left || a.bottom <= a.top {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         let (aw, ah) = ((a.right - a.left) as f32, (a.bottom - a.top) as f32);
         let k = if src.cx > 0 && src.cy > 0 { (aw / src.cx as f32).min(ah / src.cy as f32).min(1.0) } else { 1.0 };
         let (dw, dh) = ((src.cx as f32 * k) as i32, (src.cy as f32 * k) as i32);
@@ -95,7 +104,10 @@ pub(crate) unsafe fn register(host: HWND, wins: &[HWND], rects: &[RECT]) -> Vec<
             fVisible: 1,
             fSourceClientAreaOnly: 0,
         };
-        DwmUpdateThumbnailProperties(id, &p);
+        if DwmUpdateThumbnailProperties(id, &p) != 0 {
+            DwmUnregisterThumbnail(id);
+            return 0;
+        }
         id
     }).collect()
 }
@@ -118,17 +130,22 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
     GetClientRect(host, &mut r);
     let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, r.right, r.bottom));
     let ob = SelectObject(mem, bmp);
-    fill(mem, r, pal().line, sc(18));
+    let overview = host == SWWND.get() && MISSION.get();
+    let rim = if overview { winrust_common::visual_material::rim(pal().bg) } else { pal().line };
+    fill(mem, r, rim, sc(18));
     fill(mem, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(18));
     let f = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
     let of = SelectObject(mem, f);
     SetBkMode(mem, TRANSPARENT as i32);
+    if overview {
+        text(mem, "Mission Control  ·  Select a window  ·  Esc to close", RECT { left: sc(16), top: sc(8), right: r.right - sc(16), bottom: sc(38) }, pal().text, DT_CENTER);
+    }
     for (k, (&w, c)) in wins.iter().zip(rects).enumerate() {
         let on = sel == Some(k);
         if on {
             fill(mem, *c, pal().accent, sc(12));
         }
-        fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, if on { pal().active } else { pal().hover }, sc(10));
+        fill(mem, RECT { left: c.left + sc(2), top: c.top + sc(2), right: c.right - sc(2), bottom: c.bottom - sc(2) }, if overview { if on { winrust_common::visual_material::selection(pal().bg, pal().accent) } else { winrust_common::visual_material::surface(pal().bg) } } else if on { pal().active } else { pal().hover }, sc(10));
         let ic = CARD_ICONS.with_borrow(|all| all.get(&(host as usize)).and_then(|icons| icons.get(k)).copied().unwrap_or(null_mut()));
         let ic = if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic };
         let t = sc(TITLE);
@@ -239,7 +256,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 }
             } else {
                 hide_preview();
-                bring(w);
+                super::bring_from_dock(w);
             }
         }
         WM_TIMER if wp == 1 => {

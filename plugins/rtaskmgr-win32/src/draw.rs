@@ -53,7 +53,9 @@ impl App {
     // ---------------- боковая панель ----------------
     pub fn draw_nav(&self, g: &G, ui: &Ui, lay: &Lay) {
         let th = g.th;
+        let dock=winrust_common::visual_material::enabled();
         g.fill(lay.nav, th.nav);
+        if dock { g.vline(lay.nav.r-1,lay.nav.t,lay.nav.b,th.border); }
         g.glyph(lay.nav_toggle, '\u{E700}', th.text, false);
         if ui.hit == Hit::NavToggle {
             g.round(lay.nav_toggle.inset(g.px(2.0)), g.px(4.0), Some(th.hover), None);
@@ -64,9 +66,9 @@ impl App {
             let sel = page == ui.page;
             let hov = ui.hit == Hit::Nav(i);
             if sel || hov {
-                g.round(r.inset(g.px(3.0)), g.px(5.0), Some(if sel { th.sel } else { th.hover }), None);
+                g.round(r.inset(g.px(3.0)), g.px(if dock { 10.0 } else { 5.0 }), Some(if sel { th.sel } else { th.hover }), None);
             }
-            if sel {
+            if sel && !dock {
                 g.round(R::new(r.l + g.px(3.0), r.t + r.h() / 2 - g.px(8.0), r.l + g.px(6.0), r.t + r.h() / 2 + g.px(8.0)), g.px(2.0), Some(th.accent), None);
             }
             let ir = R::new(r.l, r.t, r.l + g.px(NAV_W), r.b);
@@ -83,8 +85,9 @@ impl App {
         g.fill(lay.band, th.bg);
         g.text(lay.title, page_title(ui.page), Font::Title, th.text);
         if ui.page_has_search() {
-            g.round(lay.search, g.px(5.0), Some(th.panel), Some(th.border));
-            g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4));
+            let dock=winrust_common::visual_material::enabled();
+            g.round(lay.search, g.px(if dock { 12.0 } else { 5.0 }), Some(th.panel), Some(th.border));
+            if !dock { g.hline(lay.search.l + g.px(5.0), lay.search.r - g.px(5.0), lay.search.b - 1, th.accent.lerp(th.panel, 0.4)); }
             g.glyph(R::new(lay.search.r - g.px(32.0), lay.search.t, lay.search.r - g.px(4.0), lay.search.b), '\u{E721}', th.dim, true);
         }
         for (r, btn, label, glyph) in &lay.buttons {
@@ -298,13 +301,14 @@ impl App {
         let th = g.th;
         let items = perf_items(d);
         let sel_idx = items.iter().position(|i| i.kind == ui.perf_sel).unwrap_or(0);
-        g.fill(lay.perf_list, th.bg);
+        let dock=winrust_common::visual_material::enabled();
+        g.fill(lay.perf_list, if dock { th.nav } else { th.bg });
         for (i, r) in lay.perf_items.iter().enumerate() {
             let it = &items[i];
             let sel = sel_idx == i;
             let hov = ui.hit == Hit::PerfItem(i);
             if sel || hov {
-                g.round(r.inset(g.px(2.0)), g.px(6.0), Some(if sel { th.sel } else { th.hover }), None);
+                g.round(r.inset(g.px(2.0)), g.px(if dock { 12.0 } else { 6.0 }), Some(if sel { th.sel } else { th.hover }), None);
             }
             let thumb = R::new(r.l + g.px(10.0), r.t + g.px(10.0), r.l + g.px(10.0) + g.px(72.0), r.b - g.px(10.0));
             draw_graph(g, thumb, &it.graphs[0].series, it.graphs[0].ymax, false);

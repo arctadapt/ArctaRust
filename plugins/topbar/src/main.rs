@@ -34,6 +34,14 @@ mod second; // a bar on every other monitor
 mod notif; // notifications under the calendar
 mod thumbs;
 mod wmi;
+mod visual;
+mod genie;
+mod genie_overlay;
+mod compositor;
+mod gpu_surface;
+mod refraction;
+mod menubar;
+use visual::{visual_bezier, glass_panel_progress, glass_rim_color, glass_tile_color, Spring};
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -213,8 +221,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion }
-pub(crate) const OPTS: [(Opt, &str); 17] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, CpuWidget, MemWidget, NoStore, NoAltHover, ClickPreview, OwnMonitor, PrtScRegion, VisualProfile }
+pub(crate) const OPTS: [(Opt, &str); 18] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -232,10 +240,11 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::ClickPreview, "topbar-click-preview.txt"),
     (Opt::OwnMonitor, "topbar-own-monitor.txt"),
     (Opt::PrtScRegion, "topbar-prtsc-region.txt"),
+    (Opt::VisualProfile, winrust_common::visual_material::PROFILE_FILE),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 17]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 18]> = std::sync::OnceLock::new();
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 17] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 18] {
     OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
 }
 
@@ -246,7 +255,34 @@ pub(crate) fn opt(o: Opt) -> u32 {
 pub(crate) fn set_opt(o: Opt, v: u32) {
     opt_vals()[o as usize].store(v, Relaxed);
     let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    let saved=if v==0 {match std::fs::remove_file(f){Ok(())=>true,Err(e)=>e.kind()==std::io::ErrorKind::NotFound}}else{std::fs::write(f,v.to_string()).is_ok()};
+    if matches!(o,Opt::VisualProfile) && saved {
+        winrust_common::visual_material::invalidate_profile();
+        // Existing style notification repaints native app windows.
+        unsafe{PostMessageW(HWND_BROADCAST,winrust_common::style::msg(),0,0);}
+    }
+}
+
+use winrust_common::visual_material::VisualProfile;
+fn visual_profile()->VisualProfile {VisualProfile::from_setting(opt(Opt::VisualProfile))}
+fn effective_profile(selected:VisualProfile,fullscreen:bool)->VisualProfile {
+    if fullscreen {VisualProfile::Performance}else{selected}
+}
+fn render_profile()->VisualProfile {effective_profile(visual_profile(),FULLSCREEN.load(Relaxed))}
+static OS_REDUCED_MOTION:AtomicBool=AtomicBool::new(false);
+fn motion_allowed(profile:VisualProfile,fullscreen:bool,system_reduced:bool)->bool{
+    profile!=VisualProfile::Performance && !fullscreen && !system_reduced
+}
+fn animate_ui()->bool{
+    motion_allowed(visual_profile(),FULLSCREEN.load(Relaxed),OS_REDUCED_MOTION.load(Relaxed))
+}
+unsafe fn refresh_motion_preference(){
+    // SPI_GETCLIENTAREAANIMATION: read the Windows accessibility preference.
+    // Read only; never change the user's animation configuration.
+    let mut enabled:i32=1;
+    if SystemParametersInfoW(0x1042,0,(&mut enabled as *mut i32).cast(),0)!=0{
+        OS_REDUCED_MOTION.store(enabled==0,Relaxed);
+    }
 }
 
 fn uses(name: &str) -> u32 {
@@ -292,6 +328,10 @@ thread_local! {
     static FHOT: Cell<i32> = const { Cell::new(-1) };
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static ORDER: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // unpinned windows in the order their buttons were added
+    static DOCK_TICK: Cell<bool> = const { Cell::new(false) };
+    static DOCK_POINTER: Cell<Option<i32>> = const { Cell::new(None) };
+    static LAUNCH_PULSE: Cell<Option<(u64,u64)>> = const { Cell::new(None) };
+    static DOCK_SPRINGS: RefCell<HashMap<i32, (Spring, u64, f32)>> = RefCell::new(HashMap::new());
     static HV: RefCell<HashMap<i32, (f32, u64)>> = RefCell::new(HashMap::new()); // hover fade per element: (0..1, last update ms)
     static BUSY: Cell<bool> = const { Cell::new(false) }; // a fade is still running: the painter asks for another frame
     static BAR_P: Cell<f32> = const { Cell::new(0.0) }; // bar slide: 0 = off screen, 1 = in place
@@ -328,7 +368,7 @@ fn icon_sc(v: i32) -> i32 {
 }
 fn bar_h() -> i32 {
     let d = [-6, 0, 8][i18n::style::bar_size() as usize % 3]; // small / normal / large
-    if vert() { sc(60 + d) } else { sc(BAR_H + d) }
+    if vert() { sc(60 + d) } else if dock() { sc(64 + d) } else { sc(BAR_H + d) }
 }
 /// The width of the right group: exactly what paint() draws at those offsets. A wider slot was a hole between the
 /// volume icon and the clock (and a click on empty space opened the battery panel).
@@ -390,10 +430,10 @@ unsafe fn fly_toggle() {
     SetWindowRgn(w, CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rr(12), rr(12)), 1);
     let (x, y) = if vert() { (side_x(fw), (cx - fh / 2).min(GetSystemMetrics(SM_CYSCREEN) - fh - sc(8)).max(sc(8))) } else { ((cx - fw / 2).min(scr - fw - sc(8)).max(sc(8)), pop_y(fh)) };
     TF_ANIM.set((now_ms(), x, y));
-    SetLayeredWindowAttributes(w, 0, 0, LWA_ALPHA); // tf_step fades it in
-    SetWindowPos(w, HWND_TOPMOST, x, y + tf_slide(0.0), fw, fh, SWP_SHOWWINDOW);
-    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0); // the bar's chevron turns with it
-    SetTimer(w, 1, 15, None);
+    let animated=animate_ui() && SetTimer(w,1,render_profile().frame_ms(),None)!=0;
+    SetLayeredWindowAttributes(w, 0, if animated {0} else {255}, LWA_ALPHA);
+    SetWindowPos(w, HWND_TOPMOST, x, y + if animated {tf_slide(0.0)}else{0}, fw, fh, SWP_SHOWWINDOW);
+    InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
     SetForegroundWindow(w); // so that WM_ACTIVATE tells us when the user clicks elsewhere
 }
 
@@ -405,8 +445,13 @@ unsafe fn tf_slide(e: f32) -> i32 {
 
 /// Opening progress 0..1 of the tray flyout, eased, and of its icon `n` (each one starts 25 ms after the previous).
 unsafe fn tf_progress(n: i32) -> f32 {
+    if !animate_ui(){return 1.0;}
     let age = now_ms().saturating_sub(TF_ANIM.get().0) as f32;
-    ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
+    if dock() {
+        glass_panel_progress(age - 25.0 * n as f32)
+    } else {
+        ease(((age - 25.0 * n as f32) / 200.0).clamp(0.0, 1.0))
+    }
 }
 
 unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -632,6 +677,7 @@ unsafe fn show_tip(s: String, cx: i32) {
 const SW_CLIP_TIMER: usize = 9;
 
 thread_local! {
+    static MISSION: Cell<bool> = const { Cell::new(false) };
     static SW_MON: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // the monitor it is shown on
     static SW_CARDS: RefCell<(Vec<RECT>, Vec<isize>)> = const { RefCell::new((Vec::new(), Vec::new())) }; // card rects, DWM previews
     // where the pointer was when the switcher opened: a window appearing under a still pointer gets a WM_MOUSEMOVE,
@@ -653,6 +699,21 @@ unsafe fn clipped(c: &RECT) -> bool {
         || c.top > GetSystemMetrics(SM_YVIRTUALSCREEN)
         || c.right < GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)
         || c.bottom < GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
+}
+
+/// A persistent overview opened from the menu strip; reuse the native DWM window cards.
+unsafe fn mission_toggle() {
+    if IsWindowVisible(SWWND.get()) != 0 {
+        SWITCHING.store(false, Relaxed);
+        alt_done(true);
+        return;
+    }
+    fly::close_now();
+    thumbs::hide_preview();
+    MISSION.set(true);
+    SWITCHING.store(true, Relaxed);
+    alt_tab(false);
+    if IsWindowVisible(SWWND.get()) == 0 { MISSION.set(false); }
 }
 
 unsafe fn alt_tab(back: bool) {
@@ -679,7 +740,7 @@ unsafe fn alt_tab(back: bool) {
         if n == 0 {
             return SWITCHING.store(false, Relaxed);
         }
-        SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
+        SW.set((v, if n == 1 || MISSION.get() { 0 } else if back { n - 1 } else { 1 }));
         SW_MON.set(mon);
         SW_PT.set(Some(cursor()));
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
@@ -711,10 +772,12 @@ unsafe fn sw_layout(sw: HWND) {
     let (scr, sch) = (mon.right - mon.left, mon.bottom - mon.top);
     let pad = sc(thumbs::GAP) + sc(4);
     let wins = SW.with_borrow(|(v, _)| v.clone());
-    let k = if opt(Opt::BigAltTab) != 0 { 5 } else { 3 }; // halves: bigger than the hover previews (#190)
-    let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, sch * 8 / 10 - 2 * pad, sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
-    rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
-    let (w, h) = (tw + 2 * pad, th + 2 * pad);
+    let overview = MISSION.get();
+    let header = if overview { sc(36) } else { 0 };
+    let k = if overview || opt(Opt::BigAltTab) != 0 { 5 } else { 3 };
+    let (mut rects, tw, th) = thumbs::grid(wins.len(), scr * 9 / 10 - 2 * pad, (sch * 8 / 10 - 2 * pad - header).max(1), sc(thumbs::CARD_W * k / 2), sc(thumbs::CARD_H * k / 2), sc(thumbs::GAP));
+    rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad + header, right: r.right + pad, bottom: r.bottom + pad + header });
+    let (w, h) = (tw + 2 * pad, th + 2 * pad + header);
     SW_CARDS.with_borrow_mut(|(_, ids)| thumbs::unregister(sw, ids));
     SetWindowRgn(sw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(18), rr(18)), 1);
     SetWindowPos(sw, HWND_TOPMOST, mon.left + (scr - w) / 2, mon.top + (sch - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -746,6 +809,7 @@ unsafe fn alt_close() {
 
 /// Alt released: switch to the selected window (restored if minimized). Esc: just close.
 unsafe fn alt_done(cancel: bool) {
+    MISSION.set(false);
     ShowWindow(SWWND.get(), SW_HIDE);
     KillTimer(SWWND.get(), SW_CLIP_TIMER);
     SW_CARDS.with_borrow_mut(|(r, ids)| {
@@ -794,7 +858,10 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
-            let Some(k) = at() else { return 0 };
+            let Some(k) = at() else {
+                if MISSION.get() && msg == WM_LBUTTONUP { SWITCHING.store(false, Relaxed); alt_done(true); }
+                return 0;
+            };
             SW.with_borrow_mut(|(_, i)| *i = k);
             let c = SW_CARDS.with_borrow(|(r, _)| thumbs::close_rect(&r[k]));
             if msg == WM_MBUTTONUP || (x >= c.left && x < c.right && y >= c.top && y < c.bottom) {
@@ -923,7 +990,11 @@ unsafe fn place(hwnd: HWND) {
     // No explorer (rs-shell / rust-explorer): nobody handles appbars, so set the work area ourselves. Without it maximized
     // windows slide under the bar and, covering the whole monitor, count as "fullscreen" and hide the bar.
     // Also with Explorer: it does not always honour the appbar when its own taskbar is hidden (#89).
-    let work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    let mut work = if vert() { if ab.uEdge == ABE_LEFT { RECT { left: ab.rc.right, top: 0, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: ab.rc.left, bottom: cy } } } else if at_top() { RECT { left: 0, top: ab.rc.bottom, right: cx, bottom: cy } } else { RECT { left: 0, top: 0, right: cx, bottom: ab.rc.top } };
+    // The optional upper strip shares this process and the existing work-area recovery.
+    if !dock() { DOCK_SPRINGS.with_borrow_mut(|m| m.clear()); }
+    let menu_height = menubar::sync(hwnd, cx, cy);
+    if menu_height > 0 { work.top = work.top.max(menu_height); }
     BAR_WORK.set((work.left, work.top, work.right, work.bottom));
     set_work_area(work);
     let (x, w) = bar_x_w();
@@ -931,7 +1002,10 @@ unsafe fn place(hwnd: HWND) {
     // and left a staircase (#349), so the pill is only for Windows 10, which has no DWM rounding.
     let corner: i32 = if dock() { 2 } else { 0 }; // DWMWA_WINDOW_CORNER_PREFERENCE: round / default
     let dwm = DwmSetWindowAttribute(hwnd, 33, &corner as *const i32 as _, 4) == 0;
-    SetWindowRgn(hwnd, if dock() && !dwm { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
+    let composition_only=(GetWindowLongW(hwnd,GWL_EXSTYLE) as u32)&WS_EX_NOREDIRECTIONBITMAP!=0;
+    // Composition-only windows cannot rely on DWM's redirected corner
+    // rounding. Retain the Dock's existing pill-shaped region and hit area.
+    SetWindowRgn(hwnd, if dock() && (!dwm || composition_only) { CreateRoundRectRgn(0, 0, w + 1, bar_h() + 1, bar_h(), bar_h()) } else { null_mut() }, 1);
     if vert() {
         SetWindowPos(hwnd, HWND_TOPMOST, bar_x(), 0, bar_h(), cy, SWP_NOACTIVATE | SWP_NOZORDER);
     } else {
@@ -1191,7 +1265,7 @@ unsafe fn lnk_icon(lnk: &[u16], target: &str) -> HICON {
 /// Size app icons are drawn at. Icons are loaded at exactly this size:
 /// a 32 px icon stretched by DrawIconEx comes out jagged.
 fn icon_px() -> i32 {
-    icon_sc(24)
+    icon_sc(if dock() { 40 } else { 24 })
 }
 
 /// Icon of a file, shortcut (its target's icon, no arrow) or shell item ("shell:AppsFolder\<app id>") rendered by the
@@ -1689,6 +1763,9 @@ fn refresh_status() {
         if n % 3 == 0 {
             read_wifi();
         }
+        if n % visual_profile().media_seconds() == 0 && menubar::active() && !FULLSCREEN.load(Relaxed) {
+            quick::refresh_media();
+        }
     }
     unsafe {
         // icons of apps that died without NIM_DELETE
@@ -1798,7 +1875,12 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
 }
 
 /// The buttons that share the row with Start and the apps, without the hidden ones (#277).
+// Only suppress duplicate controls if the separate menu bar actually exists.
+fn split_dock() -> bool { dock() && menubar::active() }
+fn gear_visible() -> bool { opt(Opt::NoGear) == 0 && !split_dock() }
+
 fn lead_keys() -> &'static [i32] {
+    if split_dock() { return &[]; }
     if opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0 && !vert() {
         // the wide search field takes four slots (#228)
         return if opt(Opt::NoTaskView) == 0 { &[SEARCH, SEARCH, SEARCH, SEARCH, TASKVIEW] } else { &[SEARCH; 4] };
@@ -1828,7 +1910,7 @@ fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
 unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
     SelectObject(dc, f_glyph);
     let all = [
-        (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
+        (GEAR, gear_visible().then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
         (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
         (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
     ];
@@ -1946,11 +2028,52 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
+// Fit the application group into the actual free interval, rather than
+// reserving the entire tray width on both sides of the floating Dock.
+fn dock_row_geometry(right:i32,pad:i32,gear:i32,count:i32,gap:i32,max_bw:i32,corner:bool,align_left:bool)->(i32,i32,i32){
+    let n=count.max(1);
+    let available=(right-pad-gear).max(0);
+    // On crowded rows reduce spacing before shrinking the hit targets.
+    let gap=gap.max(0).min((available-n*16).max(0)/n.max(2));
+    let bw=((available-gap*(n-1))/n).clamp(1,max_bw.max(1));
+    let left=pad+gear+if corner{bw+gap}else{0};
+    let group=n-i32::from(corner);
+    let span=if group>0{group*bw+(group-1)*gap}else{0};
+    let end=(right-span).max(left);
+    let x=if align_left{left}else{left+(end-left)/2};
+    (bw,gap,x)
+}
+
+#[cfg(test)]
+mod live_dock_layout_tests{
+    use super::dock_row_geometry;
+    #[test]
+    fn dock_row_centers_and_fits_available_space(){
+        let (bw,gap,x)=dock_row_geometry(700,12,0,6,8,62,false,false);
+        assert_eq!((bw,gap),(62,8));
+        assert!(x>=12);
+        assert!(((x-12)-(700-(x+6*bw+5*gap))).abs()<=1);
+        let (bw,gap,x)=dock_row_geometry(300,12,42,8,8,62,true,false);
+        assert!(x>=12+42+bw+gap);
+        assert!(x+7*bw+6*gap<=300);
+    }
+    #[test]
+    fn dock_row_handles_crowding_and_left_alignment(){
+        let (bw,gap,x)=dock_row_geometry(180,12,0,10,8,62,false,true);
+        assert_eq!(x,12);
+        assert!(bw>=1&&gap>=0);
+        assert!(x+10*bw+9*gap<=180);
+        let (bw,gap,_)=dock_row_geometry(0,12,42,1,8,62,false,false);
+        assert_eq!((bw,gap),(1,0));
+    }
+}
+
 fn layout(w: i32) -> Layout {
-    let gap = sc(4);
-    let clock = (w - sc(6) - clock_w(), w - sc(6));
+    let gap = sc(if dock() { 8 } else { 4 });
+    let compact = split_dock();
+    let clock = (w - sc(6) - if compact { 0 } else { clock_w() }, w - sc(6));
     let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
-    let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
+    let sys = (power.0 - sc(4) - if compact { sc(SYS_LANG) } else { sys_w() }, power.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
@@ -1958,6 +2081,15 @@ fn layout(w: i32) -> Layout {
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
+    if dock() {
+        let pad=sc(12);
+        let gear_reserve=if gear_visible(){sc(GEAR_X.1+6)}else{0};
+        let max_bw=sc(62+[-6,0,8][i18n::style::bar_size() as usize%3]);
+        let (bw,gap,x0)=dock_row_geometry(apps.0-sc(12),pad,gear_reserve,total_n,gap,max_bw,sl,i18n::style::align_left());
+        let gear_x=pad+if sl{bw+gap}else{0};
+        let start_x=if sl{pad}else{x0+if opt(Opt::StartFirst)!=0{0}else{lead*(bw+gap)}};
+        return Layout{lead,gear_x,start_x,x0,bw,gap,power,apps,sys,wid,clock};
+    }
     let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
@@ -1980,7 +2112,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     GetClientRect(hwnd, &mut r);
     // a side bar runs the same layout along its height
     let (x, l) = if vert() { (y, layout(r.bottom)) } else { (x, layout(r.right)) };
-    let (sl, gear) = (i18n::style::start_left(), opt(Opt::NoGear) == 0);
+    let (sl, gear) = (i18n::style::start_left(), gear_visible());
     if sl {
         if x < l.start_x + l.bw {
             return 0; // Start reaches all the way to the screen corner
@@ -2002,6 +2134,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.sys.0 {
         let d = x - l.sys.0;
+        if dock() && menubar::active() { return if d < sc(SYS_LANG) { LANG } else { NONE }; }
         let (lw, ww) = (sc(SYS_LANG), sc(SYS_WIFI));
         return if d < lw { LANG } else if d < lw + ww { WIFI_I } else if d < lw + ww + sc(SYS_VOL) { VOL_I } else if BAT.get().0 >= 0 { BAT_I } else { NONE };
     }
@@ -2037,19 +2170,48 @@ unsafe fn now_ms() -> u64 {
 /// Eased 0..1 hover value of one element: glides toward `on` (1) / off (0) instead of jumping. Sets BUSY while it moves,
 /// the painter then schedules another frame.
 unsafe fn hv(key: i32, on: bool) -> f32 {
-    let now = now_ms();
+    ease(hover_progress(key, on))
+}
+
+unsafe fn dock_hover(key: i32, target: f32, now: u64) -> f32 {
+    let on = target > 0.0;
+    let (v, moving) = DOCK_SPRINGS.with_borrow_mut(|springs| {
+        // Only nearby icons need an active spring.
+        if !on && !springs.contains_key(&key) {return (0.0,false);}
+        let (spring, last, previous_target) = springs.entry(key).or_insert((Spring::default(), now, 0.0));
+        let dt = now.saturating_sub(*last).min(250) as f32 / 1000.0;
+        *last = now;
+        // Elapsed idle time belongs to the previous target, not the new hover event.
+        spring.step(*previous_target, dt);
+        *previous_target = target;
+        let result=(spring.value(), !spring.settled(target));
+        if !on && !result.1 {springs.remove(&key);}
+        result
+    });
+    if moving { BUSY.set(true); }
+    v
+}
+
+unsafe fn hover_progress(key: i32, on: bool) -> f32 {
+    if !animate_ui() {return if on {1.0}else{0.0};}
+    // Monotonic high-resolution clock, isolated from GetTickCount-based shell events.
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
+        if !on && !m.contains_key(&key) {return 0.0;}
         let e = m.entry(key).or_insert((0.0, now));
         let dt = now.saturating_sub(e.1).min(50) as f32; // a long pause must not make the first frame jump
         e.1 = now;
         e.0 = if e.0 < target { (e.0 + dt / 130.0).min(target) } else { (e.0 - dt / 180.0).max(target) };
-        e.0
+        let value=e.0;
+        if !on && value==0.0 {m.remove(&key);}
+        value
     });
     if v != target {
         BUSY.set(true);
     }
-    ease(v)
+    v
 }
 
 /// Rounded highlight that fades in and out; `from` is the colour it sits on. A click also flashes it in the accent colour.
@@ -2073,6 +2235,7 @@ unsafe fn press(key: i32) {
 
 /// 1.0 right after the click, easing to 0 over 320 ms (keeps the painter running meanwhile).
 unsafe fn press_t(key: i32) -> f32 {
+    if !animate_ui() {return 0.0;}
     let (k, t0) = PRESS.get();
     let t = now_ms().saturating_sub(t0) as f32 / 320.0;
     if k != key || t >= 1.0 {
@@ -2084,6 +2247,7 @@ unsafe fn press_t(key: i32) -> f32 {
 
 /// 0..1 over 260 ms after a taskbar button first appears: new windows pop in instead of snapping into place.
 unsafe fn appear(key: isize) -> f32 {
+    if !animate_ui() {return 1.0;}
     let now = now_ms();
     let t0 = SEEN.with_borrow_mut(|m| {
         if m.len() > 512 {
@@ -2107,20 +2271,22 @@ fn bar_off() -> i32 {
 
 unsafe fn bar_anim(hwnd: HWND) {
     BAR_T.set(now_ms());
-    SetTimer(hwnd, 5, 15, None);
+    if animate_ui(){SetTimer(hwnd,5,render_profile().frame_ms(),None);}else{bar_step(hwnd);}
 }
 
 unsafe fn bar_step(hwnd: HWND) {
-    // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
-    let target = if FULLSCREEN.load(Relaxed) || (i18n::style::autohide() && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    // Fullscreen hides immediately. The floating Dock also yields to an
+    // overlapping app and returns at the screen edge.
+    let target = if FULLSCREEN.load(Relaxed) || ((dock()||i18n::style::autohide()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
     let now = now_ms();
     let dt = now.saturating_sub(BAR_T.replace(now)).min(50) as f32;
     let p = BAR_P.get();
-    let p = if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
+    let p = if !animate_ui(){target}else if p < target { (p + dt / 380.0).min(target) } else { (p - dt / 240.0).max(target) };
     BAR_P.set(p);
     let shown = p > 0.0 && IsWindowVisible(hwnd) == 0;
     if shown {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(hwnd,null(),0);
     }
     let (px, py) = bar_pos();
     // on top of the other topmost windows only when it comes back; sliding away must not raise it over a fullscreen game
@@ -2129,6 +2295,10 @@ unsafe fn bar_step(hwnd: HWND) {
         KillTimer(hwnd, 5);
         if p == 0.0 {
             ShowWindow(hwnd, SW_HIDE); // not just moved away: a hidden bar cannot cover a game
+            DOCK_POINTER.set(None);
+            DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
+            DOCK_TICK.set(false);KillTimer(hwnd,4); // no paint animation for an invisible bar
+            release_frame();
         }
     }
 }
@@ -2147,7 +2317,7 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
     }
     let mut mi: MONITORINFO = zeroed();
     mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi);
+    if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi)==0{return None;}
     let m = mi.rcMonitor;
     // A fullscreen game brought back with Alt+Tab gets the foreground while still minimized and only then switches the screen
     // over: if the bar stayed on top then, the game lost fullscreen again. The window that was fullscreen counts as such
@@ -2165,9 +2335,13 @@ unsafe fn fg_covers(bar: HWND) -> Option<RECT> {
         return None; // the desktop itself is full size (rs-shell's desktop is a rust-explorer window; a file manager is never "fullscreen")
     }
     let mut r: RECT = zeroed();
-    GetWindowRect(fg, &mut r);
+    if GetWindowRect(fg, &mut r)==0{return None;}
     let caption = GetWindowLongW(fg, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION;
-    let fs = covers_monitor(r, m, caption, IsZoomed(fg) != 0);
+    // The visible DWM frame and client bounds distinguish real fullscreen
+    // from maximized windows with invisible resize borders or a title bar.
+    let visible=frame(fg);
+    let client=client_screen_rect(fg);
+    let fs = fullscreen_geometry(r,visible,client,m,caption,IsZoomed(fg)!=0);
     // the snipping overlay covers the screen for a moment: the bar sliding away under it flickered (#224)
     let exe = if fs { exe_of(fg).to_lowercase() } else { String::new() };
     if exe.ends_with("\\snippingtool.exe") || exe.ends_with("\\screenclippinghost.exe") {
@@ -2224,43 +2398,98 @@ fn covers_monitor(r: RECT, m: RECT, caption: bool, zoomed: bool) -> bool {
     r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
 }
 
+unsafe fn client_screen_rect(w:HWND)->Option<RECT>{
+    let mut r:RECT=zeroed();
+    if GetClientRect(w,&mut r)==0||r.right<=r.left||r.bottom<=r.top{return None;}
+    let mut a=POINT{x:r.left,y:r.top};
+    let mut b=POINT{x:r.right,y:r.bottom};
+    if ClientToScreen(w,&mut a)==0||ClientToScreen(w,&mut b)==0{return None;}
+    Some(RECT{left:a.x,top:a.y,right:b.x,bottom:b.y})
+}
+
+fn fills_monitor(r:RECT,m:RECT)->bool{
+    r.right>r.left&&r.bottom>r.top&&m.right>m.left&&m.bottom>m.top
+        && r.left<=m.left.saturating_add(2)&&r.top<=m.top.saturating_add(2)
+        && r.right>=m.right.saturating_sub(2)&&r.bottom>=m.bottom.saturating_sub(2)
+}
+fn fullscreen_geometry(outer:RECT,visible:RECT,client:Option<RECT>,monitor:RECT,caption:bool,zoomed:bool)->bool{
+    covers_monitor(outer,monitor,caption,zoomed)
+        || client.is_some_and(|r|fills_monitor(r,monitor))
+        || (!caption&&fills_monitor(visible,monitor))
+}
+
 /// The hidden icons are open, or a menu (a tray app's) is: auto-hide waits (#345).
 unsafe fn tray_in_use() -> bool {
     IsWindowVisible(TRAYFLY.get()) != 0 || IsWindowVisible(FindWindowW(wide("#32768").as_ptr(), null())) != 0
 }
 
-unsafe fn fs_update(hwnd: HWND) {
-    second::update(hwnd);
-    let fs = fs_settled(fullscreen_now(hwnd));
-    // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
-    // edges all the time); Win opens Start, which brings the bar with it
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    // auto-hide: the bar leaves 2 s after the pointer does and comes back at the bottom edge (an open flyout keeps it)
-    let now = now_ms();
-    let sh = GetSystemMetrics(SM_CYSCREEN);
-    let sw = GetSystemMetrics(SM_CXSCREEN);
-    let over = if vert() {
-        if i18n::style::side() == i18n::style::Side::Left { pt.x <= 0 || (pt.x < bar_h() && BAR_P.get() > 0.0) } else { pt.x >= sw - 1 || (pt.x >= sw - bar_h() && BAR_P.get() > 0.0) }
-    } else if at_top() { pt.y <= 0 || (pt.y < bar_h() && BAR_P.get() > 0.0) } else { pt.y >= sh - 1 || (pt.y >= sh - bar_h() - dock_gap() && BAR_P.get() > 0.0) };
-    if fs || !(i18n::style::autohide() || dock_covered()) || fly::any_open() || over || tray_in_use() {
-        DESK_T.set(now);
+/// The pointer-dependent part of auto-hide is only evaluated when needed.
+unsafe fn pointer_keeps_bar()->bool {
+    let mut pt:POINT=zeroed();
+    if GetCursorPos(&mut pt)==0{return false;}
+    let shown=BAR_P.get()>0.0;
+    if vert(){
+        if i18n::style::side()==i18n::style::Side::Left {
+            pt.x<=0 || (pt.x<bar_h() && shown)
+        }else{
+            let sw=GetSystemMetrics(SM_CXSCREEN);
+            pt.x>=sw-1 || (pt.x>=sw-bar_h() && shown)
+        }
+    }else if at_top(){
+        pt.y<=0 || (pt.y<bar_h() && shown)
+    }else{
+        let sh=GetSystemMetrics(SM_CYSCREEN);
+        pt.y>=sh-1 || (pt.y>=sh-bar_h()-dock_gap() && shown)
     }
-    let desk = !fs && now.saturating_sub(DESK_T.get()) >= match opt(Opt::HideDelay) { 0 => 2000, ms => ms as u64 }; // #321
+}
+
+unsafe fn fs_update(hwnd: HWND) {
+    // One foreground/monitor snapshot per poll for both primary and secondary bars.
+    let covered=fg_covers(hwnd);
+    second::update_covered(covered);
+    let fs=fs_settled(covered.is_some_and(|m|(m.left,m.top)==(0,0)));
+    menubar::visibility(fs);
+    if fs && MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
+    // No pointer or tray queries when fullscreen, auto-hide is unnecessary,
+    // or an open flyout already keeps the bar visible.
+    let now=now_ms();
+    let autohide=i18n::style::autohide();
+    let covered_dock=!fs&&dock_covered();
+    let keep=fs||!(autohide||covered_dock)||fly::any_open();
+    let pointer= !keep&&pointer_keeps_bar();
+    let tray= !keep&&!pointer&&tray_in_use();
+    if keep||pointer||tray{DESK_T.set(now);}
+    // A maximized app that ignores the floating Dock's area must be
+    // usable immediately. Pointer-at-edge and open controls still reveal it.
+    let max_overlap=covered_dock&&IsZoomed(GetForegroundWindow())!=0;
+    let delay=if max_overlap{0}else{match opt(Opt::HideDelay){0=>2000,ms=>ms as u64}};
+    let desk=!keep&&!pointer&&!tray&&now.saturating_sub(DESK_T.get())>=delay;
     if DESK_HIDE.swap(desk, Relaxed) != desk {
         bar_anim(hwnd);
     }
     if FULLSCREEN.swap(fs, Relaxed) != fs {
         if fs {
+            genie_overlay::stop();
             fly::close_now();
             hide_tip(hwnd);
             thumbs::hide_preview();
+            let tray=TRAYFLY.get();
+            if !tray.is_null(){KillTimer(tray,1);ShowWindow(tray,SW_HIDE);}
+            DOCK_TICK.set(false);KillTimer(hwnd,4);
+            HV.with_borrow_mut(|v|v.clear());
+            DOCK_SPRINGS.with_borrow_mut(|v|v.clear());
+            SEEN.with_borrow_mut(|v|v.clear());
+            PRESS.set((i32::MIN,0));
+        } else {
+            // Restore the persisted profile without writing any preference.
+            InvalidateRect(hwnd,null(),0);
+            if menubar::active(){quick::refresh_media();}
         }
         bar_anim(hwnd);
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
+    let poll = autohide || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
     if FS_POLL.replace(poll) != poll {
         if poll {
             SetTimer(hwnd, 3, 250, None);
@@ -2282,12 +2511,18 @@ unsafe fn dock_covered() -> bool {
         return false;
     }
     let fg = GetForegroundWindow();
-    // a maximized window never hides the dock (it could stay gone until the window was restored)
-    if fg.is_null() || IsIconic(fg) != 0 || IsZoomed(fg) != 0 || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
+    if fg.is_null() || IsWindowVisible(fg)==0 || IsIconic(fg) != 0
+        || fg == BAR.load(Relaxed) as HWND || fly::any_open() {
         return false;
     }
-    let mut r: RECT = zeroed();
-    GetWindowRect(fg, &mut r);
+    // The desktop and our own panels must never trigger overlap auto-hide.
+    if window_pid(fg)==Some(std::process::id()){return false;}
+    let mut cls=[0u16;64];
+    let n=GetClassNameW(fg,cls.as_mut_ptr(),64).max(0) as usize;
+    if matches!(String::from_utf16_lossy(&cls[..n]).as_str(),"Progman"|"WorkerW"|"RustExplorer"|"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"){return false;}
+    // A maximized window may legitimately occupy the bottom edge because
+    // the floating Dock reserves no workspace. Use its visible bounds.
+    let r=frame(fg);
     let (x, w) = bar_x_w();
     let top = GetSystemMetrics(SM_CYSCREEN) - bar_h() - dock_gap();
     r.bottom > top && r.right > x && r.left < x + w
@@ -2295,7 +2530,7 @@ unsafe fn dock_covered() -> bool {
 
 /// A bar that should be on screen but is hidden or off its edge (a late display change at boot) is put back (#287).
 unsafe fn keep_in_place(hwnd: HWND) {
-    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() {
+    if FULLSCREEN.load(Relaxed) || i18n::style::autohide() || (dock()&&DESK_HIDE.load(Relaxed)) {
         return;
     }
     if BAR_P.get() < 1.0 {
@@ -2350,11 +2585,269 @@ unsafe fn note_minimize(w: HWND) {
     });
 }
 
+/// Compute geometry for a visible, non-minimized window on the primary
+/// Dock monitor. WinEvent may arrive after focus has already moved away.
+/// Native minimize/restore always happens independently of this feedback.
+unsafe fn dock_transition_plan(w:HWND)->Option<genie_overlay::Plan>{
+    let bar=BAR.load(Relaxed) as HWND;
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui()
+        ||bar.is_null()||IsWindowVisible(bar)==0||IsWindow(w)==0
+        ||IsIconic(w)!=0||IsWindowVisible(w)==0{return None;}
+    let mon=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if mon.is_null()||mon!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return None;}
+    let src=frame(w);
+    let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
+    min_rect(&mut target,bar);
+    genie_overlay::plan(src,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
+}
+
+// Native notifications are asynchronous: the next foreground event can
+// precede MINIMIZESTART and the target can take multiple ticks to become
+// iconic. Keep a bounded recent history and confirm without intercepting
+// the native operation. No new hook or content capture is involved.
+#[derive(Clone,Copy)]
+struct NativeMinFeedback{
+    hwnd:HWND,
+    pid:u32,
+    plan:genie_overlay::Plan,
+    at:u64,
+}
+const MIN_GEOMETRY_SLOTS:usize=4;
+const MIN_GEOMETRY_TTL:u64=1600;
+const MIN_EVENT_TTL:u64=500;
+const MIN_DEDUP_TTL:u64=800;
+const NATIVE_MIN_TIMER:usize=9;
+thread_local!{
+    static RECENT_MIN_GEOMETRY:Cell<[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS]>=const{Cell::new([None;MIN_GEOMETRY_SLOTS])};
+    static PENDING_NATIVE_MIN:Cell<Option<NativeMinFeedback>>=const{Cell::new(None)};
+    static RECENT_HANDLED_MIN:Cell<Option<(HWND,u32,u64)>>=const{Cell::new(None)};
+}
+unsafe fn window_pid(w:HWND)->Option<u32>{
+    let mut pid=0;
+    (GetWindowThreadProcessId(w,&mut pid)!=0&&pid!=0).then_some(pid)
+}
+fn recent_min_match(w:HWND,pid:u32,now:u64,entry:Option<(HWND,u32,u64)>)->bool{
+    entry.is_some_and(|(h,p,at)|h==w&&p==pid&&now.saturating_sub(at)<=MIN_DEDUP_TTL)
+}
+fn remember_recent_min(old:[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS],next:NativeMinFeedback)->[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS]{
+    let mut result=[None;MIN_GEOMETRY_SLOTS];
+    result[0]=Some(next);
+    let mut i=1;
+    for event in old.into_iter().flatten(){
+        if event.hwnd==next.hwnd||next.at.saturating_sub(event.at)>MIN_GEOMETRY_TTL{continue;}
+        if i==result.len(){break;}
+        result[i]=Some(event);i+=1;
+    }
+    result
+}
+fn cached_min_plan(recent:[Option<NativeMinFeedback>;MIN_GEOMETRY_SLOTS],w:HWND,pid:u32,now:u64)->Option<genie_overlay::Plan>{
+    recent.into_iter().flatten().find(|e|e.hwnd==w&&e.pid==pid&&now.saturating_sub(e.at)<=MIN_GEOMETRY_TTL).map(|e|e.plan)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum NativeMinDecision{Discard,Wait,Animate}
+fn native_min_decision(valid:bool,iconic:bool,age:u64)->NativeMinDecision{
+    if !valid||age>MIN_EVENT_TTL{NativeMinDecision::Discard}
+    else if iconic{NativeMinDecision::Animate}
+    else{NativeMinDecision::Wait}
+}
+fn primary_min_button(w:HWND)->bool{
+    !w.is_null()&&BTNS.with_borrow(|b|b.iter().take(PRIMARY_N.get()).any(|b|b.wins.contains(&w)))
+}
+unsafe fn remember_min_geometry(){
+    // Skip the geometry work when disabled. Retain recent windows as focus
+    // changes instead of replacing the only cached source prematurely.
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui(){
+        RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
+        return;
+    }
+    let bar=BAR.load(Relaxed) as HWND;
+    if bar.is_null()||IsWindowVisible(bar)==0||FULLSCREEN.load(Relaxed){
+        RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
+        return;
+    }
+    let w=GetForegroundWindow();
+    if !primary_min_button(w){return;}
+    if let (Some(pid),Some(plan))=(window_pid(w),dock_transition_plan(w)){
+        let entry=NativeMinFeedback{hwnd:w,pid,plan,at:now_ms()};
+        RECENT_MIN_GEOMETRY.set(remember_recent_min(RECENT_MIN_GEOMETRY.get(),entry));
+    }
+}
+unsafe fn native_min_started(w:HWND){
+    if !primary_min_button(w){return;}
+    let bar=BAR.load(Relaxed) as HWND;
+    if bar.is_null(){return;}
+    let monitor=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if monitor.is_null()||monitor!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return;}
+    let Some(pid)=window_pid(w)else{return;};
+    let now=now_ms();
+    if recent_min_match(w,pid,now,RECENT_HANDLED_MIN.get()){return;}
+    // Use the live frame even if focus moved, then recent geometry, and
+    // finally WINDOWPLACEMENT when the notification arrived after minimize.
+    let plan=dock_transition_plan(w)
+        .or_else(||cached_min_plan(RECENT_MIN_GEOMETRY.get(),w,pid,now))
+        .or_else(||dock_restore_plan(w));
+    if let Some(plan)=plan{
+        PENDING_NATIVE_MIN.set(Some(NativeMinFeedback{hwnd:w,pid,plan,at:now}));
+        flush_native_min();
+    }
+}
+unsafe fn flush_native_min(){
+    let bar=BAR.load(Relaxed) as HWND;
+    let Some(event)=PENDING_NATIVE_MIN.get()else{
+        if !bar.is_null(){KillTimer(bar,NATIVE_MIN_TIMER);}
+        return;
+    };
+    let now=now_ms();
+    let valid=dock()&&animate_ui()&&visual_profile()==VisualProfile::Aesthetic
+        &&!bar.is_null()&&IsWindowVisible(bar)!=0&&window_pid(event.hwnd)==Some(event.pid)
+        &&!recent_min_match(event.hwnd,event.pid,now,RECENT_HANDLED_MIN.get());
+    match native_min_decision(valid,valid&&IsIconic(event.hwnd)!=0,now.saturating_sub(event.at)){
+        NativeMinDecision::Wait=>{
+            // A private, bounded retry timer. Do not delay or initiate
+            // minimize; wait only for Windows to confirm the state.
+            if SetTimer(bar,NATIVE_MIN_TIMER,25,None)==0{PENDING_NATIVE_MIN.set(None);}
+        }
+        decision=>{
+            PENDING_NATIVE_MIN.set(None);
+            if !bar.is_null(){KillTimer(bar,NATIVE_MIN_TIMER);}
+            if decision==NativeMinDecision::Animate{
+                // Use the same protected-content-aware renderer as a Dock
+                // click rather than always drawing a synthetic placeholder.
+                RECENT_HANDLED_MIN.set(Some((event.hwnd,event.pid,now)));
+                genie_overlay::start_minimize(event.plan,event.hwnd);
+            }
+        }
+    }
+}
+fn clear_min_feedback(){
+    RECENT_MIN_GEOMETRY.set([None;MIN_GEOMETRY_SLOTS]);
+    PENDING_NATIVE_MIN.set(None);
+    RECENT_HANDLED_MIN.set(None);
+    let bar=BAR.load(Relaxed) as HWND;
+    if !bar.is_null(){unsafe{KillTimer(bar,NATIVE_MIN_TIMER);}}
+}
+#[cfg(test)]
+mod native_min_feedback_tests{
+    use super::*;
+    fn entry(w:usize,pid:u32,at:u64)->NativeMinFeedback{
+        let plan=genie_overlay::plan(RECT{left:25,top:50,right:450,bottom:330},
+            RECT{left:480,top:650,right:520,bottom:690},800,700).unwrap();
+        NativeMinFeedback{hwnd:w as HWND,pid,at,plan}
+    }
+    #[test]
+    fn explicit_minimize_events_are_deduplicated_by_handle_pid_and_age(){
+        let w=1usize as HWND;
+        let other=2usize as HWND;
+        let entry=Some((w,123,100));
+        assert!(recent_min_match(w,123,150,entry));
+        assert!(!recent_min_match(w,124,150,entry));
+        assert!(!recent_min_match(other,123,150,entry));
+        assert!(!recent_min_match(w,123,100+MIN_DEDUP_TTL+1,entry));
+    }
+    #[test]
+    fn next_foreground_can_arrive_before_previous_minimize_event(){
+        let a=entry(1,11,1000);
+        let b=entry(2,22,1010);
+        let recent=remember_recent_min([None;MIN_GEOMETRY_SLOTS],a);
+        let recent=remember_recent_min(recent,b);
+        assert!(cached_min_plan(recent,a.hwnd,11,1025).is_some());
+        assert!(cached_min_plan(recent,b.hwnd,22,1025).is_some());
+        assert!(cached_min_plan(recent,a.hwnd,99,1025).is_none());
+        assert!(cached_min_plan(recent,a.hwnd,11,1000+MIN_GEOMETRY_TTL+1).is_none());
+    }
+    #[test]
+    fn bounded_cache_replaces_duplicate_windows_and_expires_old_entries(){
+        let mut recent=[None;MIN_GEOMETRY_SLOTS];
+        for i in 1..=6{recent=remember_recent_min(recent,entry(i,i as u32,1000+i as u64));}
+        assert!(cached_min_plan(recent,1usize as HWND,1,1010).is_none());
+        assert!(cached_min_plan(recent,6usize as HWND,6,1010).is_some());
+        recent=remember_recent_min(recent,entry(6,60,1020));
+        assert_eq!(recent.into_iter().flatten().filter(|e|e.hwnd==6usize as HWND).count(),1);
+        assert!(cached_min_plan(recent,6usize as HWND,6,1021).is_none());
+        recent=remember_recent_min(recent,entry(7,7,3000));
+        assert_eq!(recent.into_iter().flatten().count(),1);
+    }
+    #[test]
+    fn delayed_native_confirmation_waits_with_a_deadline(){
+        assert_eq!(native_min_decision(true,false,30),NativeMinDecision::Wait);
+        assert_eq!(native_min_decision(true,false,250),NativeMinDecision::Wait);
+        assert_eq!(native_min_decision(true,true,300),NativeMinDecision::Animate);
+        assert_eq!(native_min_decision(true,true,MIN_EVENT_TTL+1),NativeMinDecision::Discard);
+        assert_eq!(native_min_decision(false,true,30),NativeMinDecision::Discard);
+    }
+}
+
+unsafe fn minimize(w:HWND){
+    genie_overlay::stop();
+    clear_min_feedback();
+    RECENT_HANDLED_MIN.set(window_pid(w).map(|pid|(w,pid,now_ms())));
+    let plan=dock_transition_plan(w);
+    note_minimize(w);
+    ShowWindow(w,SW_MINIMIZE);
+    if IsIconic(w)!=0 {
+        if let Some(plan)=plan{genie_overlay::start_minimize(plan,w);}
+    }
+}
+
+// Build the destination from WINDOWPLACEMENT while the real app is still
+// minimized. Native restore remains the authoritative window operation.
+fn placement_screen_rect(rect:RECT,work:RECT,monitor:RECT,tool_window:bool)->Option<RECT>{
+    if rect.right<=rect.left||rect.bottom<=rect.top{return None;}
+    let (dx,dy)=if tool_window{(0,0)}else{
+        (work.left.checked_sub(monitor.left)?,work.top.checked_sub(monitor.top)?)
+    };
+    Some(RECT{left:rect.left.checked_add(dx)?,top:rect.top.checked_add(dy)?,
+        right:rect.right.checked_add(dx)?,bottom:rect.bottom.checked_add(dy)?})
+}
+unsafe fn dock_restore_plan(w:HWND)->Option<genie_overlay::Plan>{
+    let bar=BAR.load(Relaxed) as HWND;
+    if !dock()||visual_profile()!=VisualProfile::Aesthetic||!animate_ui()
+        ||bar.is_null()||IsWindowVisible(bar)==0||IsWindow(w)==0
+        ||IsIconic(w)==0||IsWindowVisible(w)==0{return None;}
+    let mon=MonitorFromWindow(w,MONITOR_DEFAULTTONULL);
+    if mon.is_null()||mon!=MonitorFromWindow(bar,MONITOR_DEFAULTTONULL){return None;}
+    let mut mi:MONITORINFO=zeroed();
+    mi.cbSize=size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon,&mut mi)==0{return None;}
+    let mut wp:WINDOWPLACEMENT=zeroed();
+    wp.length=size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(w,&mut wp)==0{return None;}
+    let maximized=wp.flags&0x0002!=0||WAS_MAX.with_borrow(|v|v.contains(&w));
+    let source=if maximized{mi.rcWork}else{
+        let tool=(GetWindowLongW(w,GWL_EXSTYLE) as u32)&WS_EX_TOOLWINDOW!=0;
+        placement_screen_rect(wp.rcNormalPosition,mi.rcWork,mi.rcMonitor,tool)?
+    };
+    let mut target=ShellHookInfo{hwnd:w,rc:zeroed()};
+    min_rect(&mut target,bar);
+    genie_overlay::plan(source,target.rc,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN))
+}
+
+// Explicit Dock restore defers the real window only if the DWM thumbnail
+// animation was successfully armed. Repeated clicks leave the pending
+// animation intact. Alt+Tab and unsupported apps retain native bring.
+unsafe fn bring_from_dock(w:HWND){
+    if genie_overlay::restoring(w){return;}
+    PENDING_NATIVE_MIN.set(None);
+    genie_overlay::stop();
+    if let Some(plan)=dock_restore_plan(w){
+        if genie_overlay::start_restore(plan,w){return;}
+    }
+    bring(w);
+}
+
 /// Switches to a window (Alt+Tab, its button, a preview, a menu). A maximized one comes back maximized in a single step; any
 /// other minimized one goes through SwitchToThisWindow, the call Windows' own Alt+Tab makes: it activates and restores in one
 /// step. Restoring first and activating after made a fullscreen game get the foreground, lose it to the previous window and
 /// get it again; it then gave up on fullscreen (stayed black).
 pub(crate) unsafe fn bring(w: HWND) {
+    genie_overlay::stop();
+    bring_native(w);
+}
+
+// Also used after the last Genie frame; the overlay owns its own cleanup.
+unsafe fn bring_native(w: HWND) {
+    PENDING_NATIVE_MIN.set(None);
+    if IsWindow(w)==0{return;}
     // WPF_RESTORETOMAXIMIZED: the window was maximized before it was minimized, so it must come back maximized.
     const RESTORE_TO_MAX: u32 = 0x0002;
     let mut wp: WINDOWPLACEMENT = zeroed();
@@ -2464,11 +2957,12 @@ thread_local! {
 
 /// Repaints (GDI+, the costly part) only when something shown changed; `tick`: every 10th tick anyway as a safety net.
 unsafe fn repaint_if_changed(hwnd: HWND, tick: bool) {
+    menubar::refresh();
     let (last, quiet) = SIG.get();
     let s = view_sig();
     if s != last || (tick && quiet >= 10) {
         SIG.set((s, 0));
-        InvalidateRect(hwnd, null(), 0);
+        if IsWindowVisible(hwnd)!=0 {InvalidateRect(hwnd, null(), 0);}
         second::invalidate();
     } else if tick {
         SIG.set((s, quiet + 1));
@@ -2490,6 +2984,21 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
     let relevant = match ev {
         0x0003 => {
             fs_update(bar); // EVENT_SYSTEM_FOREGROUND: the active button and fullscreen may change
+            remember_min_geometry();
+            true
+        }
+        0x0016 => { // EVENT_SYSTEM_MINIMIZESTART: existing notification, not a new hook
+            native_min_started(w);
+            true
+        }
+        0x0017 => { // EVENT_SYSTEM_MINIMIZEEND: discard any stale candidate for this window
+            if PENDING_NATIVE_MIN.get().is_some_and(|p|p.hwnd==w){
+                PENDING_NATIVE_MIN.set(None);
+                KillTimer(bar,NATIVE_MIN_TIMER);
+            }
+            if RECENT_HANDLED_MIN.get().is_some_and(|(source,_,_)|source==w){
+                RECENT_HANDLED_MIN.set(None);
+            }
             true
         }
         0x8001 => known(),           // destroyed: it can no longer be asked anything, but it may be one of ours
@@ -2505,7 +3014,13 @@ unsafe extern "system" fn win_event(_: windows_sys::Win32::UI::Accessibility::HW
 unsafe fn view_sig() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    BTNS.with_borrow(|b| b.iter().for_each(|b| (b.pin, b.icon as usize, b.wins.iter().map(|&w| (w as usize, IsIconic(w))).collect::<Vec<_>>()).hash(&mut h)));
+    BTNS.with_borrow(|buttons|{
+        buttons.len().hash(&mut h);
+        for b in buttons {
+            (b.pin,b.icon as usize,b.wins.len()).hash(&mut h);
+            for &w in &b.wins {(w as usize,IsIconic(w)).hash(&mut h);}
+        }
+    });
     (GetForegroundWindow() as usize, BAT.get(), VOL.get(), WIFI.get(), INET.get(), EXPLORER_UP.load(Relaxed), clock_texts(), lang_name()).hash(&mut h);
     TAPPS.with_borrow(|t| t.iter().for_each(|x| (x.hwnd as usize, x.uid, x.icon as usize, x.hidden, &x.tip).hash(&mut h)));
     h.finish()
@@ -2645,7 +3160,96 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
 thread_local! {
     static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
     static FONTS: Cell<([HFONT; 4], u64)> = const { Cell::new(([null_mut(); 4], 0)) };
+    static FRAME: RefCell<Option<FrameBuffer>> = const { RefCell::new(None) };
 }
+
+/// One compatible drawing buffer for the primary Dock. Keep the original
+/// selected bitmap so that cleanup always deselects the owned bitmap first.
+struct FrameBuffer {
+    dc:HDC,
+    bitmap:HBITMAP,
+    original:HGDIOBJ,
+    width:i32,
+    height:i32,
+    prefer_dib:bool,
+    pixels:*mut u8,
+    pixel_len:usize,
+}
+impl FrameBuffer {
+    unsafe fn new(wdc:HDC,width:i32,height:i32,prefer_dib:bool)->Option<Self>{
+        if !frame_size_ok(width,height){return None;}
+        let dc=CreateCompatibleDC(wdc);
+        if dc.is_null(){return None;}
+        let mut pixels=std::ptr::null_mut::<u8>();
+        let mut pixel_len=0;
+        let mut bitmap:HBITMAP=null_mut();
+        // Shared top-down BGRX layout for the Dock and isolated GPU bridge.
+        // Cap directly accessible pixels to 16 MiB, otherwise keep the DDB path.
+        if prefer_dib {
+            if let Some((_,len))=gpu_surface::frame_layout(width as u32,height as u32) {
+                let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{
+                    biSize:size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth:width,biHeight:-height,biPlanes:1,biBitCount:32,
+                    biCompression:BI_RGB,..zeroed()
+                },bmiColors:[zeroed()]};
+                let mut bits=std::ptr::null_mut();
+                bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,null_mut(),0);
+                if !bitmap.is_null() && !bits.is_null(){
+                    pixels=bits.cast();
+                    pixel_len=len;
+                    std::ptr::write_bytes(pixels,0,len);
+                }else{
+                    if !bitmap.is_null(){DeleteObject(bitmap);}
+                    bitmap=null_mut();
+                }
+            }
+        }
+        if bitmap.is_null(){bitmap=CreateCompatibleBitmap(wdc,width,height);}
+        if bitmap.is_null(){DeleteDC(dc);return None;}
+        let original=SelectObject(dc,bitmap);
+        if original.is_null() || original as isize == -1 {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return None;
+        }
+        Some(Self{dc,bitmap,original,width,height,prefer_dib,pixels,pixel_len})
+    }
+    fn matches(&self,width:i32,height:i32,prefer_dib:bool)->bool{
+        self.width==width && self.height==height && self.prefer_dib==prefer_dib
+    }
+    /// Copy initialized private pixels into the DIB after flushing GDI.
+    unsafe fn copy_bgrx(&mut self,pixels:&[u8])->bool{
+        if self.pixels.is_null() || pixels.len()!=self.pixel_len || GdiFlush()==0{return false;}
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(),self.pixels,self.pixel_len);
+        true
+    }
+    /// Borrow only our own initialized DIB pixels after flushing GDI.
+    /// The mutable borrow prevents safe concurrent drawing through this buffer.
+    unsafe fn bgrx(&mut self)->Option<&[u8]>{
+        if self.pixels.is_null() || self.pixel_len==0 || GdiFlush()==0 {return None;}
+        Some(std::slice::from_raw_parts(self.pixels,self.pixel_len))
+    }
+}
+impl Drop for FrameBuffer {
+    fn drop(&mut self){
+        unsafe{
+            SelectObject(self.dc,self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+fn frame_size_ok(width:i32,height:i32)->bool{
+    width>0 && height>0 && (width as u64)*(height as u64)<=16*1024*1024
+}
+unsafe fn take_frame(wdc:HDC,width:i32,height:i32,prefer_dib:bool)->Option<FrameBuffer>{
+    // No RefCell borrow across drawing or Win32 calls.
+    let old=FRAME.take();
+    if old.as_ref().is_some_and(|b|b.matches(width,height,prefer_dib)){return old;}
+    drop(old);
+    FrameBuffer::new(wdc,width,height,prefer_dib)
+}
+fn release_frame(){gpu_surface::release_live();drop(FRAME.take());}
 
 fn key_of(v: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
@@ -2654,45 +3258,164 @@ fn key_of(v: impl std::hash::Hash) -> u64 {
     h.finish() | 1 // never 0, the "empty" key
 }
 
+/// Cache construction only: interpolate a small palette grid into a native
+/// top-down BGRX bitmap. The foreground, input and saved opacity are untouched.
+const MAX_GLASS_PIXELS: usize = 1024 * 1024;
+
+fn glass_position(pos:usize, extent:usize, samples:usize)->(usize,usize,u32) {
+    if extent<=1 || samples<=1{return (0,0,0);}
+    let scaled=pos*(samples-1)*256/(extent-1);
+    let lo=scaled/256;
+    (lo,(lo+1).min(samples-1),(scaled%256) as u32)
+}
+
+fn glass_lerp(a:u32,b:u32,weight:u32)->u32 {
+    let channel=|shift:u32|{
+        let a=(a>>shift)&255;
+        let b=(b>>shift)&255;
+        (a*(256-weight)+b*weight+128)>>8
+    };
+    channel(0)|(channel(8)<<8)|(channel(16)<<16)
+}
+
+fn dock_material_pixels(width:usize,height:usize,bg:u32,profile:VisualProfile)->Option<Vec<u32>> {
+    if profile==VisualProfile::Performance || width==0 || height==0 || width>8192 || height>512{return None;}
+    let size=width.checked_mul(height)?;
+    if size>MAX_GLASS_PIXELS{return None;}
+    let cols=width.min(if profile==VisualProfile::Balanced{16}else{32});
+    let rows=height.min(profile.glass_bands() as usize);
+    let mut samples=[0u32;32*24];
+    let unit=|p:usize,n:usize|if n==1{0.5}else{p as f32/(n-1) as f32};
+    for y in 0..rows {
+        for x in 0..cols {
+            samples[y*cols+x]=winrust_common::visual_material::dock_glass(bg,unit(x,cols),unit(y,rows),profile.glass_detail());
+        }
+    }
+    let mut pixels=Vec::new();
+    pixels.try_reserve_exact(size).ok()?;
+    let mut row=[0u32;32];
+    for y in 0..height {
+        let (a,b,t)=glass_position(y,height,rows);
+        for x in 0..cols {
+            row[x]=glass_lerp(samples[a*cols+x],samples[b*cols+x],t);
+        }
+        for x in 0..width {
+            let (a,b,t)=glass_position(x,width,cols);
+            let color=glass_lerp(row[a],row[b],t);
+            // COLORREF 0x00BBGGRR -> BI_RGB 0x00RRGGBB (little-endian B,G,R,0).
+            pixels.push(color.swap_bytes()>>8);
+        }
+    }
+    Some(pixels)
+}
+
+unsafe fn draw_smooth_dock_material(dc:HDC,width:i32,height:i32,bg:u32,profile:VisualProfile)->bool {
+    if width<=0 || height<=0{return false;}
+    let Some(pixels)=dock_material_pixels(width as usize,height as usize,bg,profile)else{return false;};
+    let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{
+        biSize:size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth:width,biHeight:-height,biPlanes:1,biBitCount:32,
+        biCompression:BI_RGB,..zeroed()
+    },bmiColors:[zeroed()]};
+    // A partial or failed upload is replaced by the entire legacy grid.
+    SetDIBitsToDevice(dc,0,0,width as u32,height as u32,0,0,0,height as u32,pixels.as_ptr().cast(),&info,DIB_RGB_COLORS)==height
+}
+
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
 unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits()));
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), opt(Opt::VisualProfile)));
     let (mut dc, mut bmp, k) = BG.get();
-    if k == key && !dc.is_null() {
+    if k == key && !dc.is_null() && !bmp.is_null() {
         return dc;
     }
-    if dc.is_null() {
+    if !frame_size_ok(cr.right,h){return null_mut();}
+    let fresh=dc.is_null();
+    if fresh {
         dc = CreateCompatibleDC(wdc);
+        if dc.is_null(){return null_mut();}
+    }
+    // Select the new bitmap first: deleting a selected bitmap fails.
+    let replacement = CreateCompatibleBitmap(wdc, cr.right, h);
+    if replacement.is_null() {
+        if fresh {DeleteDC(dc);}
+        return null_mut();
+    }
+    let prev=SelectObject(dc,replacement);
+    if prev.is_null() || prev as isize == -1 {
+        DeleteObject(replacement);
+        if fresh {DeleteDC(dc);}
+        return null_mut();
     }
     if !bmp.is_null() {
         DeleteObject(bmp);
     }
-    bmp = CreateCompatibleBitmap(wdc, cr.right, h);
-    SelectObject(dc, bmp); // the DC's first bitmap is the stock 1x1 one: nothing to give back
+    bmp = replacement;
     BG.set((dc, bmp, key));
-    // frosted-glass look: a hairline on top, a faint light catch under it, then the panel colour fading in
-    let lit = mix(pal().bg, pal().text, 0.045);
-    if vert() {
+    // Cached glass-inspired body for Dock only; other themes keep their
+    // original background. No per-frame texture or desktop sampling.
+    let profile=visual_profile();
+    let lit = mix(p.bg, p.text, 0.045);
+    if dock() && !vert() {
+        // Smooth, bounded raster on cache misses only. Performance stays
+        // flat and allocation/API failures retain the original grid.
+        if !draw_smooth_dock_material(dc,cr.right,h,p.bg,profile) {
+            let rows=profile.glass_bands().min(h).max(1);
+            let cols=match profile{VisualProfile::Performance=>1,VisualProfile::Balanced=>16,VisualProfile::Aesthetic=>32}.min(cr.right).max(1);
+            for i in 0..rows{
+                let top=i*h/rows;
+                let bottom=(i+1)*h/rows;
+                let y=(i as f32+0.5)/rows as f32;
+                for j in 0..cols{
+                    let left=j*cr.right/cols;
+                    let right=(j+1)*cr.right/cols;
+                    let x=(j as f32+0.5)/cols as f32;
+                    let color=winrust_common::visual_material::dock_glass(p.bg,x,y,profile.glass_detail());
+                    fill(dc,RECT{left,top,right,bottom},color,0);
+                }
+            }
+        }
+    } else if vert() {
         fill(dc, cr, pal().bg, 0);
     } else {
         for y in 0..h {
             fill(dc, RECT { left: 0, top: y, right: cr.right, bottom: y + 1 }, mix(lit, pal().bg, (y as f32 / sc(18) as f32).min(1.0)), 0);
         }
     }
-    winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if !dock(){winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);}
     if vert() {
         // the hairline faces the windows
         let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
         fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
     }
     let edge = if at_top() { h - 1 } else { 0 }; // the hairline faces the windows
-    if !vert() {
+    if !vert() && !dock() {
         fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
     }
-    if !at_top() && !vert() {
-        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+    if !at_top() && !vert() && !dock() {
+        fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(p.bg, p.text, 0.08), 0);
+    }
+    // Glass rim is rendered only on background cache misses, not on every hover frame.
+    let rim_segments=visual_profile().rim_segments();
+    if dock() && !vert() && h > 4 && cr.right > 4 && rim_segments>1 {
+        let width = cr.right;
+        let segments = width.min(rim_segments);
+        for i in 0..segments {
+            let left = i * width / segments;
+            let right = (i + 1) * width / segments;
+            let t = i as f32 / (segments - 1) as f32;
+            let detail=profile.glass_detail();
+            let upper=winrust_common::visual_material::dock_glass_rim(p.bg,t,true,detail);
+            let lower=winrust_common::visual_material::dock_glass_rim(p.bg,t,false,detail);
+            fill(dc, RECT { left, top: 1, right, bottom: 2 }, upper, 0);
+            fill(dc, RECT { left, top: h - 2, right, bottom: h - 1 }, lower, 0);
+            if profile==VisualProfile::Aesthetic && h>=8 {
+                let material=winrust_common::visual_material::dock_glass(p.bg,t,0.05,1.0);
+                let inner=winrust_common::visual_material::glass_inner_edge(material,upper,0.25);
+                fill(dc,RECT{left,top:2,right,bottom:3},inner,0);
+            }
+        }
     }
     dc
 }
@@ -2728,10 +3451,44 @@ unsafe fn paint(hwnd: HWND) {
     GetClientRect(hwnd, &mut cr);
     let h = cr.bottom;
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, h));
-    let old = SelectObject(dc, bmp);
-    // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    if wdc.is_null() || cr.right<=0 || h<=0 {
+        DOCK_TICK.set(false);KillTimer(hwnd,4);
+        EndPaint(hwnd,&ps);
+        if wdc.is_null(){gpu_surface::disable_live(hwnd);}
+        return;
+    }
+    let frame=take_frame(wdc,cr.right,h,dock());
+    if frame.is_none(){gpu_surface::disable_live(hwnd);}
+    // A failed allocation falls back to direct GDI paint, never a null DC.
+    let dc=frame.as_ref().map_or(wdc,|b|b.dc);
+    let background=bg_layer(wdc,cr);
+    let background_copied=!background.is_null() && BitBlt(dc,0,0,cr.right,h,background,0,0,SRCCOPY)!=0;
+    let background_key=if background_copied{BG.get().2}else{0};
+    if !background_copied {
+        fill(dc,cr,pal().bg,0);
+    }
+    // A narrow, local specular glint above the cached material. No new
+    // surface or timer: existing pointer invalidation drives the effect.
+    if background_copied && dock() && !vert() && animate_ui()
+        && render_profile()==VisualProfile::Aesthetic && h>4 && cr.right>4 {
+        if let Some(axis)=DOCK_POINTER.get().filter(|&x|x>=0 && x<cr.right) {
+            let radius=sc(64).max(1);
+            let left=axis.saturating_sub(radius).max(0);
+            let right=axis.saturating_add(radius).min(cr.right);
+            let step=((right-left+15)/16).max(1);
+            let mut x=left;
+            while x<right {
+                let end=(x+step).min(right);
+                let center=x+(end-x)/2;
+                let strength=visual::cursor_glint(axis,center,radius);
+                let t=center as f32/(cr.right-1) as f32;
+                let base=winrust_common::visual_material::dock_glass_rim(pal().bg,t,true,1.0);
+                let lit=mix(base,rgb(255,255,255),strength*0.22);
+                fill(dc,RECT{left:x,top:1,right:end,bottom:2},lit,0);
+                x=end;
+            }
+        }
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -2744,7 +3501,7 @@ unsafe fn paint(hwnd: HWND) {
     }
     let l = layout(cr.right);
     let fg = GetForegroundWindow();
-    let (top, bot) = (sc(4), h - sc(4));
+    let (top, bot) = if dock() {(sc(6),h-sc(6))}else{(sc(4),h-sc(4))};
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     let hot = HOT.get();
@@ -2752,6 +3509,21 @@ unsafe fn paint(hwnd: HWND) {
 
     paint_lead(dc, &l, hot, f_glyph, cell);
 
+    // Keep input rectangles fixed even at maximum magnification.
+    let motion = dock() && animate_ui();
+    let now = now_ms();
+    let amount = if motion { render_profile().magnification() } else { 0.0 };
+    let pointer = DOCK_POINTER.get().filter(|&axis| {
+        let count = primary_n() as i32;
+        count > 1 && (hot >= 1 || hot == NONE) && axis >= l.btn_pos(1)
+            && axis < l.btn_pos(count-1) + l.bw
+    });
+    DOCK_SPRINGS.with_borrow_mut(|springs| {
+        springs.retain(|&key,(_,last,_)|motion && key>=0 && (key as usize)<PRIMARY_N.get()
+            && now.saturating_sub(*last)<30_000);
+    });
+    let launch = LAUNCH_PULSE.get().filter(|&(_,start)|motion && now.saturating_sub(start)<visual::LAUNCH_MS);
+    if launch.is_none() { LAUNCH_PULSE.set(None); }
     // Start, pinned apps, open windows (center)
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
@@ -2759,12 +3531,35 @@ unsafe fn paint(hwnd: HWND) {
             let r = RECT { left: x, top, right: x + l.bw, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
-            let (th, ta, tp) = (hv(i as i32, hot == i as i32), hv(2000 + i as i32, act), press_t(i as i32));
-            if th > 0.01 || ta > 0.01 || tp > 0.0 {
+            let th = if motion {
+                let target = if i==0 { (hot==0) as u8 as f32 }
+                    else { pointer.map_or(0.0, |axis|visual::dock_focus(axis,x+l.bw/2,l.bw+l.gap)) };
+                dock_hover(i as i32,target,now)
+            } else { hv(i as i32, hot == i as i32) };
+            let (ta, tp) = (hv(2000 + i as i32, act), press_t(i as i32));
+            if !dock() && (th > 0.01 || ta > 0.01 || tp > 0.0) {
                 fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), active_bg, ta), pal().accent, 0.5 * tp), sc(8));
             }
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
+            }
+            if i == 0 && dock() {
+                // Original launcher grid, drawn inside the same Start hit target.
+                let side=(l.bw-sc(8)).min(sc(32)).min(bot-top-sc(8));
+                if side>=sc(12) {
+                    let cx=(r.left+r.right)/2;
+                    let cy=mid-sc(2)-(sc(3) as f32*th) as i32;
+                    let tile=RECT{left:cx-side/2,top:cy-side/2,right:cx-side/2+side,bottom:cy-side/2+side};
+                    fill(dc,tile,mix(pal().bg,pal().text,0.18+0.08*th),sc(10));
+                    let step=(side/4).max(1);
+                    let dot=(step/2).max(1);
+                    for dy in -1..=1 {for dx in -1..=1 {
+                        let x=cx+dx*step-dot/2;let y=cy+dy*step-dot/2;
+                        fill(dc,RECT{left:x,top:y,right:x+dot,bottom:y+dot},pal().text,dot);
+                    }}
+                    continue;
+                }
+                // On crowded layouts retain the original small Start glyph.
             }
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
@@ -2784,11 +3579,43 @@ unsafe fn paint(hwnd: HWND) {
             let ic = if ic.is_null() { b.wins.first().map_or(ic, |&w| icon_of(w)) } else { ic }; // a pin whose icon failed to load (#91)
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             // squeezes on click, grows in when new, lifts a pixel on hover
-            let isz = (icon_px().min(l.bw - sc(6)) as f32 * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            // Smooth magnification is restricted to Dock; hit targets do not move.
+            let (lift, zoom, room) = if dock() {
+                (if motion {sc(4)} else {0}, 0.28*th*amount, sc(6))
+            } else {
+                (sc(1), 0.0, sc(12))
+            };
+            let capacity = (bot - top - room).min(l.bw - sc(6)).max(1);
+            let base_size = if dock() { visual::dock_profile_base_size(icon_px(),capacity,amount) } else { icon_px().min(l.bw - sc(6)) };
+            let jump = match (launch,b.pin) {
+                (Some((id,start)),Some(index)) if PINS.with_borrow(|pins|pins.get(index).is_some_and(|p|key_of(&p.lnk)==id)) => {
+                    BUSY.set(true);
+                    visual::launch_height(now.saturating_sub(start))*amount
+                }
+                _ => 0.0,
+            };
+            // Trade hover headroom for lift so a launch stays inside the bar.
+            let scale = 1.0 + zoom*(1.0-jump) - 0.06*jump;
+            let isz = (base_size as f32 * scale * (1.0 - 0.18 * tp) * (0.55 + 0.45 * appear(key))) as i32;
+            let isz = isz.clamp(1, capacity);
             if !ic.is_null() {
-                DrawIconEx(dc, x + (l.bw - isz) / 2, mid - isz / 2 - sc(2) - (sc(1) as f32 * th) as i32, ic, isz, isz, 0, null_mut(), DI_NORMAL);
+                let rise = lift as f32*th*(1.0-jump) + sc(9) as f32*jump;
+                let iy = if dock() {
+                    visual::dock_icon_top(top,bot-sc(6),isz,rise.round() as i32)
+                } else {
+                    (mid - isz / 2 - sc(2) - rise.round() as i32).max(top)
+                };
+                DrawIconEx(dc, x + (l.bw - isz) / 2, iy, ic, isz, isz, 0, null_mut(), DI_NORMAL);
             }
-            if !b.wins.is_empty() {
+            if dock() && !b.wins.is_empty() {
+                // A compact dot denotes a running app, independent of window count.
+                let d=sc(4).max(2).min(l.bw);
+                let cx=x+l.bw/2;
+                let py=bot-d;
+                let col=if act||att{pal().text}else{mix(pal().dim,pal().text,0.35)};
+                let width=(d+(sc(8) as f32*ta).round() as i32).min(l.bw);
+                fill(dc,RECT{left:cx-width/2,top:py,right:cx-width/2+width,bottom:py+d},mix(col,pal().accent,0.55*ta),d);
+            } else if !b.wins.is_empty() {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let pw = sc(6) + (sc(12) as f32 * ta) as i32; // the running-app pill stretches when its window is active
                 let py = bot - sc(4);
@@ -2829,6 +3656,13 @@ unsafe fn paint(hwnd: HWND) {
     widgets::paint(dc, l.wid.0, top, bot);
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+    // In split mode the upper strip owns status and calendar. Keep language, tray, power and widgets here.
+    if dock() && menubar::active() {
+        glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
+        SelectObject(dc, f_txt);
+        text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
+        break 'horiz;
+    }
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
@@ -2869,14 +3703,24 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
     }
 
-    BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, of);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    if BUSY.get() {
-        SetTimer(hwnd, 4, 16, None); // next animation frame
+    SelectObject(dc,of);
+    if let Some(mut frame)=frame {
+        let visible=IsWindowVisible(hwnd)!=0;
+        let (cached_dc,_,cached_key)=BG.get();
+        let key=if cached_dc==background && cached_key==background_key{background_key}else{0};
+        let presented=visible && !FULLSCREEN.load(Relaxed) && gpu_surface::present_live(hwnd,&mut frame,background,key);
+        if !presented {BitBlt(wdc,0,0,cr.right,h,dc,0,0,SRCCOPY);}
+        if visible {FRAME.set(Some(frame));}
+    }
+    if BUSY.get() && !FULLSCREEN.load(Relaxed) && IsWindowVisible(hwnd)!=0 {
+        // Balanced/Aesthetic share the 16 ms cadence. Keep an armed Dock
+        // timer rather than restarting its interval on every paint.
+        let animated_dock=dock() && animate_ui();
+        let ticking=(animated_dock && DOCK_TICK.get())
+            || SetTimer(hwnd,4,render_profile().frame_ms(),None)!=0;
+        DOCK_TICK.set(ticking && animated_dock);
     } else {
+        DOCK_TICK.set(false);
         KillTimer(hwnd, 4);
     }
     EndPaint(hwnd, &ps);
@@ -3065,7 +3909,7 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
     fly::menu(tip_cx(&bar_layout(hwnd), h), Some((icon, "", name, sub)), items, move |i| {
         match acts.get(i).copied() {
             Some(A::Win(w)) => {
-                bring(w);
+                bring_from_dock(w);
             }
             Some(A::Open) => open(&wide(&launch)),
             Some(A::Pin) => {
@@ -3554,10 +4398,9 @@ unsafe fn win_num(n: usize) {
     let i = wins.iter().position(|&w| w == GetForegroundWindow());
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
-        note_minimize(w);
-        ShowWindow(w, SW_MINIMIZE);
+        minimize(w);
     } else {
-        bring(w);
+        bring_from_dock(w);
     }
 }
 
@@ -3669,6 +4512,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => lnk.iter().for_each(|l| {
                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
+                    if dock() && animate_ui() {
+                        LAUNCH_PULSE.set(Some((key_of(l),now_ms())));
+                    }
                     open(l)
                 }),
                 (Some(&w), false) => close_window(w), // right / middle click
@@ -3683,10 +4529,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     // like the Windows taskbar: the active app's button minimizes it, a minimized one restores, any other raises
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
-                        note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        minimize(fg);
                     } else {
-                        bring(w);
+                        bring_from_dock(w);
                     }
                 }
                 _ => {}
@@ -3706,6 +4551,10 @@ struct ShellHookInfo {
 /// flies there instead of to the bottom left corner of the screen.
 unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
     let (w, l) = ((*info).hwnd, bar_layout(bar));
+    // Use the actual client origin, not the resting Dock position: the
+    // Dock may be sliding, auto-hidden or on a negative-coordinate edge.
+    let mut origin:POINT=zeroed();
+    if ClientToScreen(bar,&mut origin)==0{return;}
     let exe = exe_of(w);
     let i = BTNS.with_borrow(|b| b.iter().position(|b| b.wins.contains(&w)).or_else(|| b.iter().position(|b| !exe.is_empty() && b.wins.first().is_some_and(|&x| exe_of(x) == exe))));
     let x = match i {
@@ -3713,12 +4562,13 @@ unsafe fn min_rect(info: *mut ShellHookInfo, bar: HWND) {
         None => (l.x0 + l.apps.0) / 2, // no button (yet): the middle of the bar
     };
     if vert() {
-        let left = bar_x() + sc(4);
-        (*info).rc = RECT { left, top: x, right: left + bar_h() - sc(8), bottom: x + l.bw };
+        let left=origin.x+sc(4);
+        let top=origin.y+x;
+        (*info).rc=RECT{left,top,right:left+(bar_h()-sc(8)).max(1),bottom:top+l.bw.max(1)};
         return;
     }
-    let (top, x) = (bar_top() + sc(4), x + bar_x_w().0);
-    (*info).rc = RECT { left: x, top, right: x + l.bw, bottom: top + bar_h() - sc(8) };
+    let (top,x)=(origin.y+sc(4),origin.x+x);
+    (*info).rc=RECT{left:x,top,right:x+l.bw.max(1),bottom:top+(bar_h()-sc(8)).max(1)};
 }
 
 /// Screen x of the middle of a bar element, for its tooltip and menus.
@@ -3731,6 +4581,7 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         LANG => l.sys.0 + sc(21),
+        WIFI_I | VOL_I | BAT_I if dock() && menubar::active() => l.sys.1,
         WIFI_I => l.sys.0 + sc(58),
         VOL_I => l.sys.0 + sc(90),
         BAT_I => l.sys.0 + sc(130),
@@ -3815,7 +4666,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
         WM_TIMER if wp == 4 => {
-            InvalidateRect(hwnd, null(), 0);
+            if FULLSCREEN.load(Relaxed)||IsWindowVisible(hwnd)==0 {DOCK_TICK.set(false);KillTimer(hwnd,4);}else{InvalidateRect(hwnd,null(),0);}
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
@@ -3849,18 +4700,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
+        WM_TIMER if wp == NATIVE_MIN_TIMER => flush_native_min(),
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
             WIN_DIRTY.set(false);
             hide_taskbar_if_shown();
             refresh_windows();
+            flush_native_min();
             repaint_if_changed(hwnd, false);
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
             refresh_status();
+            refresh_motion_preference();
+            gpu_surface::check_live_health(hwnd);
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
                 InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
@@ -3869,6 +4724,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 refresh_windows(); // safety net for a window event the hook did not report
             }
             fs_update(hwnd); // style switches (auto-hide, dock) take effect without a window event
+            remember_min_geometry();
             drag_hover(hwnd);
             keep_in_place(hwnd);
             repaint_if_changed(hwnd, true);
@@ -3879,6 +4735,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
+                DOCK_POINTER.set(None);
                 if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
                 hide_tip(hwnd);
                 InvalidateRect(hwnd, null(), 0);
@@ -3887,6 +4744,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
+            let axis=if vert(){y}else{x};
+            let previous=DOCK_POINTER.replace(Some(axis));
             if HOT.replace(h) != h {
                 hide_tip(hwnd);
                 if h != NONE {
@@ -3894,8 +4753,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
+            else if previous!=Some(axis) && !DOCK_TICK.get() && dock() && animate_ui()
+                && (h>=1 || h==NONE || (!vert() && render_profile()==VisualProfile::Aesthetic)) {
+                InvalidateRect(hwnd,null(),0);
+            }
         }
         WM_MOUSELEAVE => {
+            DOCK_POINTER.set(None);
             hide_tip(hwnd);
             HOT.set(-1);
             InvalidateRect(hwnd, null(), 0);
@@ -3942,6 +4806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP => {
             let drag = BUTTON_DRAG.take();
             if let Some(drag) = drag {
+                DOCK_POINTER.set(Some(if vert(){(lp>>16) as i16 as i32}else{(lp&0xffff) as i16 as i32}));
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 if drag.moved {
@@ -3961,15 +4826,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => place(hwnd),
+        WM_DISPLAYCHANGE => {clear_min_feedback();genie_overlay::stop();release_frame();place(hwnd);}
+        WM_SETTINGCHANGE if wp==0x1043 => {refresh_motion_preference();if !animate_ui(){genie_overlay::stop();}InvalidateRect(hwnd,null(),0);}
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
+            clear_min_feedback();
+            genie_overlay::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
             SHAppBarMessage(ABM_REMOVE, &mut ab);
+            if MISSION.get() { SWITCHING.store(false, Relaxed); alt_done(true); }
+            menubar::release();
+            gpu_surface::unregister_live(hwnd);
+            release_frame();
+            // Delete the background DC before deleting its selected bitmap.
+            let (dc,bmp,_)=BG.replace((null_mut(),null_mut(),0));
+            if !dc.is_null(){DeleteDC(dc);}
+            if !bmp.is_null(){DeleteObject(bmp);}
+            let (fonts,_)=FONTS.replace(([null_mut();4],0));
+            for font in fonts {if !font.is_null(){DeleteObject(font);}}
             set_work_area(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); // ours: give the strip back
             second::release();
             show_taskbar(OLD_STATE.get());
@@ -3983,8 +4861,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     0
 }
 
+// The preview build has a distinct entry point and never dispatches the
+// shell's normal startup, restore, capture or flyout command line paths.
+#[cfg(feature = "alpha-preview-only")]
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let glass = match args.as_slice() {
+        [] => true,
+        [arg] if arg == std::ffi::OsStr::new("--plain") => false,
+        _ => std::process::exit(2),
+    };
+    unsafe { SetProcessDPIAware(); }
+    gpu_surface::presenter_preview(glass);
+}
+
+#[cfg(not(feature = "alpha-preview-only"))]
+fn main() {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    if args.iter().any(|a|a=="--gpu-benchmark") {
+        let [flag,profile,output]=args.as_slice() else{std::process::exit(2)};
+        if flag!="--gpu-benchmark"{std::process::exit(2);}
+        let Some(profile)=profile.to_str() else{std::process::exit(2)};
+        unsafe{SetProcessDPIAware();}
+        std::process::exit(if gpu_surface::run_benchmark(profile,std::path::Path::new(output)).is_ok(){0}else{1});
+    }
     unsafe {
+        // Diagnostic only: return before shell hooks, work-area or taskbar changes.
+        if std::env::args().any(|a|a=="--gpu-presenter-preview" || a=="--glass-refraction-preview") {
+            SetProcessDPIAware();
+            gpu_surface::presenter_preview(std::env::args().any(|a|a=="--glass-refraction-preview"));
+            return;
+        }
+        if std::env::args().any(|a| a == "--gpu-preview" || a == "--genie-preview" || a == "--genie-restore-preview" || a=="--gpu-bridge-preview" || a=="--gpu-overlay-preview" || a=="--gpu-refraction-preview") {
+            SetProcessDPIAware();
+            let genie=if std::env::args().any(|a|a=="--genie-restore-preview") {Some(true)} else if std::env::args().any(|a|a=="--genie-preview") {Some(false)} else {None};
+            let overlay=std::env::args().any(|a|a=="--gpu-overlay-preview");
+            let bridge=overlay||std::env::args().any(|a|a=="--gpu-bridge-preview");
+            gpu_surface::preview(genie,bridge,overlay,std::env::args().any(|a|a=="--gpu-refraction-preview"));
+            return;
+        }
         if std::env::args().any(|a| a == "--restore") {
             show_taskbar(saved_taskbar_state().unwrap_or(ABS_ALWAYSONTOP as usize));
             forget_taskbar_state();
@@ -4037,6 +4952,7 @@ fn main() {
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         SetProcessDPIAware();
+        refresh_motion_preference();
         let dc = GetDC(null_mut());
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
         ReleaseDC(null_mut(), dc);
@@ -4050,7 +4966,29 @@ fn main() {
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), bar_h(), null_mut(), null_mut(), hi, null());
+        // All GPU modes are per-session opt-in. Only the deliberately
+        // translucent mode requests a composition-only HWND, after the
+        // private-window recovery probe has accepted the style conversion.
+        let requested=gpu_surface::LiveMode::from_flags(
+            std::env::args().any(|a|a=="--gpu-dock"),
+            std::env::args().any(|a|a=="--gpu-glass-dock"),
+            std::env::args().any(|a|a=="--gpu-translucent-dock"));
+        let gpu_mode=requested.filter(|&mode|gpu_surface::live_eligible_for(mode)
+            && (mode!=gpu_surface::LiveMode::Translucent || gpu_surface::translucent_fallback_probe()));
+        let base_ex=WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_NOACTIVATE;
+        let renderer_ex=match gpu_mode{
+            Some(gpu_surface::LiveMode::Translucent)=>WS_EX_NOREDIRECTIONBITMAP,
+            Some(_)=>0,
+            None=>WS_EX_LAYERED,
+        };
+        let mut hwnd=CreateWindowExW(base_ex|renderer_ex,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
+        if hwnd.is_null() && gpu_mode.is_some() {
+            hwnd=CreateWindowExW(base_ex|WS_EX_LAYERED,class.as_ptr(),class.as_ptr(),WS_POPUP,0,0,GetSystemMetrics(SM_CXSCREEN),bar_h(),null_mut(),null_mut(),hi,null());
+        }else if !hwnd.is_null() {
+            if let Some(mode)=gpu_mode{gpu_surface::register_live(hwnd,mode);}
+        }
+        // Do not hide Explorer or reserve work area if our window failed.
+        if hwnd.is_null(){return;}
         // Our own Shell_TrayWnd (hidden, topmost, so apps find it before explorer's): apps register their tray icons here.
         let tc = wide("Shell_TrayWnd");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hi, lpszClassName: tc.as_ptr(), ..zeroed() });
@@ -4229,6 +5167,31 @@ mod tests {
     }
 
     #[test]
+    fn true_fullscreen_client_can_have_caption_and_maximized_flags(){
+        use super::{RECT,fullscreen_geometry};
+        let monitor=RECT{left:0,top:0,right:1920,bottom:1080};
+        let outer=RECT{left:-8,top:-8,right:1928,bottom:1088};
+        let ordinary_client=RECT{top:52,..monitor};
+        assert!(fullscreen_geometry(outer,monitor,Some(monitor),monitor,true,true));
+        assert!(!fullscreen_geometry(outer,monitor,Some(ordinary_client),monitor,true,true));
+        assert!(fullscreen_geometry(monitor,monitor,Some(RECT{left:1,top:1,right:1919,bottom:1079}),monitor,false,false));
+        assert!(!fullscreen_geometry(outer,monitor,Some(ordinary_client),monitor,true,false));
+    }
+
+    #[test]
+    fn restore_placement_accounts_for_top_work_area(){
+        use super::{RECT,placement_screen_rect};
+        let monitor=RECT{left:0,top:0,right:1920,bottom:1080};
+        let work=RECT{top:28,..monitor};
+        let normal=RECT{left:100,top:100,right:900,bottom:700};
+        let restored=placement_screen_rect(normal,work,monitor,false).unwrap();
+        assert_eq!((restored.left,restored.top,restored.right,restored.bottom),(100,128,900,728));
+        let tool=placement_screen_rect(normal,work,monitor,true).unwrap();
+        assert_eq!((tool.left,tool.top,tool.right,tool.bottom),(100,100,900,700));
+        assert!(placement_screen_rect(RECT{right:0,..normal},work,monitor,false).is_none());
+    }
+
+    #[test]
     fn a_middle_click_goes_round_the_monitors() {
         let m = [[0, 0, 1000, 1000], [1000, 0, 3000, 500]];
         assert_eq!(super::next_spot((500, 500), &m), Some((2000, 250)));
@@ -4396,5 +5359,130 @@ mod monitor_tests {
         let got: Vec<(isize, usize)> = out.iter().map(|b| (b.mon, b.wins.len())).collect();
         assert_eq!(primary, 3); // Start, the idle pin, the loose app
         assert_eq!(got, [(0, 0), (0, 0), (0, 1), (2, 1), (2, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    #[test]
+    fn fullscreen_override_is_temporary() {
+        for selected in [VisualProfile::Performance,VisualProfile::Balanced,VisualProfile::Aesthetic] {
+            assert_eq!(effective_profile(selected,true),VisualProfile::Performance);
+            assert_eq!(effective_profile(selected,false),selected);
+        }
+    }
+    #[test]
+    fn motion_policy_respects_accessibility_and_fullscreen(){
+        for profile in [VisualProfile::Performance,VisualProfile::Balanced,VisualProfile::Aesthetic]{
+            assert!(!motion_allowed(profile,true,false));
+            assert!(!motion_allowed(profile,false,true));
+            assert_eq!(motion_allowed(profile,false,false),profile!=VisualProfile::Performance);
+        }
+    }
+    #[test]
+    fn visual_profiles_default_and_cost_order() {
+        let p=VisualProfile::Performance;let b=VisualProfile::Balanced;let a=VisualProfile::Aesthetic;
+        assert_eq!(VisualProfile::from_setting(0),b);
+        assert_eq!(VisualProfile::from_setting(u32::MAX),b);
+        assert_eq!(VisualProfile::from_setting(1),p);
+        assert_eq!(VisualProfile::from_setting(2),a);
+        assert!(p.frame_ms()>b.frame_ms());
+        assert!(p.media_seconds()>b.media_seconds() && b.media_seconds()>a.media_seconds());
+        assert_eq!(p.magnification(),0.0);
+        assert!(b.magnification()<a.magnification());
+        assert!(p.rim_segments()<b.rim_segments() && b.rim_segments()<a.rim_segments());
+        assert_eq!(p.glass_bands(),1);
+        assert!(p.glass_bands()<b.glass_bands() && b.glass_bands()<a.glass_bands());
+    }
+}
+
+#[cfg(test)]
+mod frame_buffer_tests {
+    use super::*;
+    #[test]
+    fn dock_raster_bounds_and_channels(){
+        assert!(dock_material_pixels(128,48,0x202020,VisualProfile::Performance).is_none());
+        for (w,h) in [(0,1),(1,0),(8193,1),(1,513),(8192,512)] {
+            assert!(dock_material_pixels(w,h,0,VisualProfile::Aesthetic).is_none());
+        }
+        for profile in [VisualProfile::Balanced,VisualProfile::Aesthetic] {
+            let color=winrust_common::visual_material::dock_glass(0x123456,0.5,0.5,profile.glass_detail());
+            assert_eq!(dock_material_pixels(1,1,0x123456,profile),Some(vec![color.swap_bytes()>>8]));
+            let pixels=dock_material_pixels(257,49,0x202020,profile).unwrap();
+            assert_eq!(pixels.len(),257*49);
+            assert!(pixels.iter().all(|&p|p<=0xffffff));
+            assert!(pixels[0]>pixels[48*257]);
+            for row in pixels.chunks_exact(257) {
+                for pair in row.windows(2) {
+                    for shift in [0,8,16] {
+                        let a=((pair[0]>>shift)&255) as i32;
+                        let b=((pair[1]>>shift)&255) as i32;
+                        assert!((a-b).abs()<=2,"unexpected material discontinuity");
+                    }
+                }
+            }
+        }
+        assert_eq!(glass_position(0,9,3),(0,1,0));
+        assert_eq!(glass_position(8,9,3),(2,2,0));
+        assert_eq!(glass_lerp(0x00112233,0x00445566,0),0x00112233);
+        assert_eq!(glass_lerp(0x00112233,0x00445566,256),0x00445566);
+    }
+    #[test]
+    fn native_smooth_material_upload_matches_top_down_pixels(){
+        unsafe {
+            let w=17;
+            let h=9;
+            let mut frame=FrameBuffer::new(null_mut(),w,h,true).expect("private DIB");
+            assert!(draw_smooth_dock_material(frame.dc,w,h,0x123456,VisualProfile::Aesthetic));
+            let expected=dock_material_pixels(w as usize,h as usize,0x123456,VisualProfile::Aesthetic).unwrap();
+            let actual=frame.bgrx().expect("direct pixels");
+            for (value,bytes) in expected.iter().zip(actual.chunks_exact(4)) {
+                assert_eq!(&value.to_le_bytes()[..3],&bytes[..3]);
+            }
+        }
+    }
+    #[test]
+    fn frame_allocation_is_bounded() {
+        assert!(frame_size_ok(3840,100));
+        assert!(!frame_size_ok(0,100));
+        assert!(!frame_size_ok(-1,100));
+        assert!(!frame_size_ok(i32::MAX,i32::MAX));
+    }
+    #[test]
+    fn owned_dib_pixels_are_top_down_and_bgrx() {
+        unsafe {
+            let mut frame=FrameBuffer::new(null_mut(),8,4,true).expect("private DIB");
+            let dc=frame.dc;
+            let top=CreateSolidBrush(0x00332211);
+            let bottom=CreateSolidBrush(0x00665544);
+            assert!(!top.is_null()&&!bottom.is_null());
+            assert_ne!(FillRect(dc,&RECT{left:0,top:0,right:8,bottom:2},top),0);
+            assert_ne!(FillRect(dc,&RECT{left:0,top:2,right:8,bottom:4},bottom),0);
+            DeleteObject(top);
+            DeleteObject(bottom);
+            let pixels=frame.bgrx().expect("direct pixels");
+            assert_eq!(pixels.len(),128);
+            assert_eq!(&pixels[..3],&[0x33,0x22,0x11]);
+            assert_eq!(&pixels[96..99],&[0x66,0x55,0x44]);
+        }
+    }
+    #[test]
+    fn same_size_reuses_buffer_and_resize_replaces_dimensions() {
+        unsafe {
+            let screen=GetDC(null_mut());
+            assert!(!screen.is_null());
+            let a=take_frame(screen,64,32,true).expect("compatible buffer");
+            let bitmap=a.bitmap;
+            FRAME.set(Some(a));
+            let b=take_frame(screen,64,32,true).unwrap();
+            assert_eq!(b.bitmap,bitmap);
+            FRAME.set(Some(b));
+            let c=take_frame(screen,128,32,true).unwrap();
+            assert!(c.matches(128,32,true));
+            drop(c);
+            release_frame();
+            ReleaseDC(null_mut(),screen);
+        }
     }
 }

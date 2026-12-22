@@ -58,6 +58,7 @@ use windows_sys::Win32::{
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 use winrust_common::style::{pal, style, ui_face};
+use winrust_common::visual_material as material;
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
 }
@@ -69,10 +70,10 @@ fn c_bg() -> Rgb {
     cr(pal().bg)
 }
 fn c_border() -> Rgb {
-    cr(pal().line)
+    cr(if material::enabled() { material::rim(pal().bg) } else { pal().line })
 }
 fn c_sel() -> Rgb {
-    cr(pal().active)
+    cr(if material::enabled() { material::selection(pal().bg, pal().accent) } else { pal().active })
 }
 fn c_accent() -> Rgb {
     cr(pal().accent)
@@ -771,7 +772,7 @@ unsafe fn apply_style(main: HWND) {
     }
     // Windows 11: rounded corners (square in the terminal and tiling styles), dark frame, border colour. Windows 10 rejects the corner attribute.
     let square = style().square();
-    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
+    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, if material::enabled() { material::dark(pal().bg) as i32 } else { !style().light() as i32 }, rgb(c_border()) as i32);
     let hr = DwmSetWindowAttribute(main, 33, &round as *const _ as _, 4);
     DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
     DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
@@ -784,6 +785,7 @@ unsafe fn apply_style(main: HWND) {
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == winrust_common::style::msg() {
         winrust_common::style::reload();
+        material::invalidate_profile();
         apply_style(h);
         InvalidateRect(h, null(), 0);
         return 0;
@@ -1756,14 +1758,18 @@ unsafe fn paint(h: HWND) {
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
-    let old = SelectObject(mem, bmp);
-    draw(mem, w, hgt, &v);
-    BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    if !dc.is_null() && w>0 && hgt>0 {
+        let mem=CreateCompatibleDC(dc);
+        let bmp=if mem.is_null(){null_mut()}else{CreateCompatibleBitmap(dc,w,hgt)};
+        let old=if bmp.is_null(){null_mut()}else{SelectObject(mem,bmp)};
+        if !old.is_null() && old as isize != -1 {
+            draw(mem,w,hgt,&v);
+            BitBlt(dc,0,0,w,hgt,mem,0,0,SRCCOPY);
+            SelectObject(mem,old);
+        }else{draw(dc,w,hgt,&v);}
+        if !bmp.is_null(){DeleteObject(bmp);}
+        if !mem.is_null(){DeleteDC(mem);}
+    }
     EndPaint(h, &ps);
 }
 
@@ -1802,7 +1808,10 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, c_bg());
+    let glass=material::enabled();
+    let detail=if glass{material::profile().glass_detail()}else{0.0};
+    let panel=if glass {cr(material::glass_chrome(pal().bg,pal().accent,detail))}else{c_bg()};
+    fill(dc,0,0,w,hgt,panel);
 
     let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
     let nrows = v.rows.len();
@@ -1811,10 +1820,17 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    if glass && w>p(22) {
+        // Native Spotlight-style inset field; the existing caret and hit geometry stay intact.
+        round_rect(g, p(10) as f32, p(8) as f32, (w - p(20)) as f32, p(INPUT_H - 16) as f32, 14.0 * s, c_border());
+        round_rect(g, p(11) as f32, p(9) as f32, (w - p(22)) as f32, p(INPUT_H - 18) as f32, 13.0 * s, cr(material::glass_card(pal().bg,pal().accent,detail)));
+    }
     if nrows > 0 && v.purge.is_none() {
         let y = rows_top as f32 + v.sel_f * row_h;
         round_rect(g, p(PAD) as f32, y + 2.0 * s, (w - 2 * p(PAD)) as f32, row_h - 4.0 * s, 10.0 * s, c_sel());
-        round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
+        if !glass {
+            round_rect(g, p(PAD + 4) as f32, y + row_h / 2.0 - 10.0 * s, 3.0 * s, 20.0 * s, 1.5 * s, c_accent());
+        }
     }
     GdipDeleteGraphics(g);
 
@@ -1826,7 +1842,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let shown = String::from_utf16_lossy(&v.text);
     if v.text.is_empty() {
         let hint = if v.run { winrust_common::t!("Программа, папка, документ или сайт", "Type a program, folder, document or website", ja: "プログラム、フォルダー、ドキュメント、Web サイトを入力", pt: "Digite um programa, pasta, documento ou site", zh: "键入程序、文件夹、文档或网站") } else { winrust_common::t!("Файлы, приложения, команды  ·  mods — магазин модов", "Files, apps, commands  ·  mods opens the mod store", ja: "ファイル、アプリ、コマンド  ·  mods で MOD ストア", pt: "Arquivos, apps, comandos  ·  mods abre a loja de mods", zh: "文件、应用、命令  ·  输入 mods 打开模组商店") };
-        text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER);
+        let hint = if material::enabled() && !v.run { "Search files, apps and commands" } else { hint };
+        text(dc, v.fonts[F_INPUT], c_faint(), area, hint, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
         let mut size: SIZE = zeroed();
         let old = SelectObject(dc, v.fonts[F_INPUT] as _);

@@ -134,7 +134,7 @@ fn name_sid(account: &str) -> Option<String> {
 /// right there.
 fn shell_sid(session: u32) -> Option<String> {
     const NAMES: [&str; 4] = ["explorer.exe", "topbar.exe", "rust-explorer.exe", "rs-shell.exe"];
-    let mut best: Option<(usize, bool, String)> = None; // (rank of the name, same session, SID)
+    let mut best: Option<(usize, String)> = None; // (rank of the name, SID in this session only)
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -148,14 +148,11 @@ fn shell_sid(session: u32) -> Option<String> {
             let name = String::from_utf16_lossy(&e.szExeFile[..len]);
             if let Some(rank) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(&name)) {
                 let mut s = 0u32;
-                let same = ProcessIdToSessionId(e.th32ProcessID, &mut s) != 0 && s == session;
-                if let Some(sid) = process_sid(e.th32ProcessID) {
-                    let better = match &best {
-                        None => true,
-                        Some((r, bs, _)) => (same, rank) > (*bs, *r) || (same == *bs && rank < *r),
-                    };
-                    if better {
-                        best = Some((rank, same, sid));
+                if ProcessIdToSessionId(e.th32ProcessID, &mut s) != 0 && s == session {
+                    if let Some(sid) = process_sid(e.th32ProcessID) {
+                        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                            best = Some((rank, sid));
+                        }
                     }
                 }
             }
@@ -163,18 +160,20 @@ fn shell_sid(session: u32) -> Option<String> {
         }
         CloseHandle(snap);
     }
-    best.map(|(_, _, sid)| sid)
+    best.map(|(_, sid)| sid)
 }
 
 fn detect() -> Result<Session, String> {
     unsafe {
         let mut session = 0u32;
-        ProcessIdToSessionId(GetCurrentProcessId(), &mut session);
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return Err("Could not determine the installer's Windows session".into());
+        }
         // The session table first: it is a query about the session, not an enumeration, so it answers even where
         // walking the process list does not (a restricted token, an unreachable WMI, an unknown shell executable).
         let sid = wts_user(session).and_then(|a| name_sid(&a)).or_else(|| shell_sid(session));
         let token = process_sid(GetCurrentProcessId()).ok_or_else(|| t!("не удалось прочитать SID учётной записи установщика", "could not read the installer's own account SID", ja: "インストーラーのアカウント SID を読み取れませんでした", pt: "não foi possível ler o SID da conta do instalador", zh: "无法读取安装程序自身账户的 SID").to_string())?;
-        // Neither way worked: change nothing, since the elevated account may be another admin's (init_soft lets uninstall go on).
+        // Neither way worked: change nothing, since the elevated account may be another admin's.
         let sid = sid.ok_or_else(|| t!("не удалось определить пользователя сеанса", "could not determine the signed-in user", ja: "サインイン中のユーザーを特定できませんでした", pt: "não foi possível identificar o usuário conectado", zh: "无法确定登录用户").to_string())?;
         if matches!(sid.as_str(), "S-1-5-18" | "S-1-5-19" | "S-1-5-20") {
             return Err(t!("оболочка сеанса запущена не от обычного пользователя (SYSTEM или служба)", "the session shell does not run as a normal user (SYSTEM or a service)", ja: "セッションのシェルが通常のユーザーとして実行されていません (SYSTEM またはサービス)", pt: "o shell da sessão não roda como um usuário comum (SYSTEM ou um serviço)", zh: "会话外壳未以普通用户身份运行（SYSTEM 或服务）").into());
@@ -191,14 +190,6 @@ pub(crate) fn init() -> Result<&'static Session, String> {
         unsafe { env::set_var(i18n::reg::SID_ENV, &s.sid) };
     }
     Ok(s)
-}
-
-/// Uninstall must work even when the user cannot be told (a broken session is when it is needed most): then the elevated
-/// account's own HKCU is used and the failure becomes a warning.
-pub(crate) fn init_soft() {
-    if let Err(e) = init() {
-        soft(t!("пользователь сеанса не определён, настройки пользователя убираются у текущей учётной записи", "signed-in user unknown, per-user settings are removed from the current account", ja: "サインイン中のユーザーが不明なため、ユーザーごとの設定は現在のアカウントから削除されます", pt: "usuário conectado desconhecido; as configurações por usuário são removidas da conta atual", zh: "登录用户未知，将从当前账户移除用户设置"), Err(e));
-    }
 }
 
 /// PowerShell: `$u` = the account scheduled tasks are registered for.
